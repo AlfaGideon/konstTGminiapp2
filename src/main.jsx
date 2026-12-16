@@ -9,6 +9,7 @@ const defaults = { provider: 'DeepSeek', baseUrl: 'https://api.deepseek.com', mo
 // GitHub OAuth Client IDs are public identifiers; never embed a client secret in the APK.
 const githubClientId = import.meta.env.VITE_GITHUB_CLIENT_ID || 'Ov23liAsui14sqDa1JJH';
 const initialFiles = [
+  { path: 'index.html', content: `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orbit — идеи становятся продуктами</title><style>*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,sans-serif;color:#252333;background:radial-gradient(ellipse at 80% 25%,#e9e1ff,transparent 42%),#f8f7fc}.nav{height:68px;padding:0 7%;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e8e5ef}.logo{font-weight:800;font-size:20px}.logo span{color:#8c70df}.links{display:flex;gap:28px;color:#797786;font-size:13px}.nav button,.cta{border:0;border-radius:9px;padding:11px 16px;background:#282432;color:#fff;font-weight:700}.hero{max-width:780px;margin:15vh auto 0;padding:24px;text-align:center}.eyebrow{font-size:11px;letter-spacing:.18em;font-weight:800;color:#8669d7}.hero h1{font-size:clamp(48px,8vw,92px);line-height:.96;letter-spacing:-.07em;margin:22px 0}.hero h1 span{color:#9072e4}.hero p{max-width:500px;margin:0 auto;color:#777482;line-height:1.8}.cta{display:inline-block;margin-top:28px;background:#8a6cde;padding:15px 20px}.features{display:flex;justify-content:center;gap:14px;margin-top:48px}.features article{min-width:145px;padding:16px;border:1px solid #e4deef;border-radius:12px;background:#ffffffa8;font-size:13px;font-weight:700}.features b{display:block;margin-bottom:6px;color:#8c70df;font-size:19px}</style></head><body><header class="nav"><div class="logo">Orbit<span>.</span></div><nav class="links"><span>Возможности</span><span>О проекте</span></nav><button>Войти</button></header><main class="hero"><div class="eyebrow">ВАШИ ИДЕИ — БЕЗ ГРАНИЦ</div><h1>Создавайте<br><span>что угодно.</span></h1><p>От первой идеи до готового приложения. Всё начинается с простого разговора.</p><button class="cta">Начать проект ↗</button><section class="features"><article><b>✦</b>Просто</article><article><b>◉</b>Свободно</article><article><b>↗</b>Ваше</article></section></main></body></html>` },
   { path: 'src/App.jsx', content: `import React from 'react';\n\nexport default function App() {\n  return (\n    <main className="app-shell">\n      <header className="topbar">\n        <span className="brand">Orbit</span>\n        <nav>\n          <a href="#features">Возможности</a>\n          <a href="#about">О проекте</a>\n        </nav>\n        <button className="login">Войти</button>\n      </header>\n      <section className="hero">\n        <p className="eyebrow">ВАШИ ИДЕИ — БЕЗ ГРАНИЦ</p>\n        <h1>Создавайте<br /><span>что угодно.</span></h1>\n        <p className="subhead">От первой идеи до готового приложения. Всё начинается с простого разговора.</p>\n        <button className="primary">Начать проект <span>↗</span></button>\n      </section>\n    </main>\n  );\n}` },
   { path: 'src/styles.css', content: `:root { font-family: Inter, sans-serif; color: #f8f9fc; background: #111318; }\n* { box-sizing: border-box; }\nbody { margin: 0; }\n.app-shell { min-height: 100vh; }\n.topbar { display:flex; align-items:center; justify-content:space-between; padding:24px 8%; }\n.brand { font-weight:800; letter-spacing:-.06em; font-size:24px; }\nnav { display:flex; gap:32px; }\na { color:#a9adbb; text-decoration:none; }\n.login,.primary { border:0; border-radius:12px; padding:13px 18px; font-weight:700; }\n.login { background:#242731; color:white; }\n.hero { max-width:800px; margin:15vh auto 0; padding:24px; text-align:center; }\n.eyebrow { color:#a78bfa; letter-spacing:.16em; font-size:11px; font-weight:800; }\nh1 { font-size:clamp(56px,10vw,112px); line-height:.95; letter-spacing:-.08em; margin:28px 0; }\nh1 span { color:#9a7cff; }\n.subhead { max-width:480px; margin:0 auto 34px; color:#a9adbb; line-height:1.7; }\n.primary { background:#9a7cff; color:#15121f; padding:16px 22px; }` },
   { path: 'package.json', content: `{"name":"orbit-app","version":"1.0.0","scripts":{"dev":"vite"},"dependencies":{"react":"^18.3.1"}}` },
@@ -29,6 +30,31 @@ async function postOAuthForm(url, params) {
   if (!response.ok) throw new Error(data.error_description || `GitHub OAuth ${response.status}`);
   return data;
 }
+function buildStaticPreview(indexHtml, files, owner='', repo='', branch='main') {
+  const documentNode = new DOMParser().parseFromString(indexHtml, 'text/html');
+  const findFile = (ref) => {
+    const clean = decodeURIComponent((ref || '').split(/[?#]/)[0]).replace(/^\.\//, '').replace(/^\//, '');
+    if (!clean || /^(https?:|data:|blob:|#)/i.test(ref || '')) return null;
+    return files.find(f => f.path === clean) || files.find(f => f.path.endsWith(`/${clean}`)) || files.find(f => f.path.split('/').at(-1) === clean.split('/').at(-1));
+  };
+  const moduleScripts = [...documentNode.querySelectorAll('script[type="module"]')];
+  if (moduleScripts.length) return { ok:false, reason:'Этот проект использует JavaScript-модули (например, React/Vite). Для настоящего предпросмотра ему нужна сборка проекта; исходники не запускаются прямо в APK.' };
+  documentNode.querySelectorAll('link[rel="stylesheet"]').forEach(link => {
+    const cssFile = findFile(link.getAttribute('href'));
+    if (cssFile) { const style = documentNode.createElement('style'); style.textContent = cssFile.content; link.replaceWith(style); }
+    else if (!/^https:\/\//i.test(link.getAttribute('href') || '')) link.remove();
+  });
+  documentNode.querySelectorAll('script[src]').forEach(script => {
+    const source = script.getAttribute('src') || '';
+    const jsFile = findFile(source);
+    if (jsFile && /\.m?js$/i.test(jsFile.path) && !/\.jsx?$/i.test(source)) { script.textContent = jsFile.content; script.removeAttribute('src'); }
+    else script.remove();
+  });
+  documentNode.querySelectorAll('link[rel="modulepreload"]').forEach(el => el.remove());
+  if (!documentNode.querySelector('meta[name="viewport"]')) { const meta=documentNode.createElement('meta');meta.name='viewport';meta.content='width=device-width,initial-scale=1';documentNode.head.prepend(meta); }
+  if (owner && repo && !documentNode.querySelector('base')) { const base=documentNode.createElement('base');base.href=`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/`;documentNode.head.prepend(base); }
+  return { ok:true, html:'<!doctype html>\n'+documentNode.documentElement.outerHTML };
+}
 
 function App() {
   const [config, setConfig] = useState(() => ({ ...defaults, ...JSON.parse(localStorage.getItem('sborka-config') || '{}') }));
@@ -47,6 +73,10 @@ function App() {
   const [showGithubKey, setShowGithubKey] = useState(false);
   const [selectedFile, setSelectedFile] = useState('src/App.jsx');
   const [files, setFiles] = useState(initialFiles);
+  const [previewHtml, setPreviewHtml] = useState(initialFiles.find(f=>f.path==='index.html')?.content || '');
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [previewMode, setPreviewMode] = useState('sample');
+  const [previewMessage, setPreviewMessage] = useState('Демонстрационная страница локального проекта');
   const [message, setMessage] = useState('');
   const [messages, setMessages] = useState(starterMessages);
   const [pending, setPending] = useState(null);
@@ -106,7 +136,7 @@ function App() {
     const repo = githubRepos.find(r => r.full_name === fullName);
     if (!repo) return;
     const next = { owner: repo.owner.login, repo: repo.name, branch: repo.default_branch || 'main' };
-    setGh(next); localStorage.setItem('sborka-github', JSON.stringify(next)); setToast(`Выбран ${repo.full_name}`);
+    setGh(next); localStorage.setItem('sborka-github', JSON.stringify(next)); setShowSettings(false); setShowGithub(false); setToast(`Загружаю ${repo.full_name}…`); loadRepo(next);
   }
   function saveSettings() {
     localStorage.setItem('sborka-config', JSON.stringify(config)); localStorage.setItem('sborka-key', apiKey);
@@ -137,18 +167,31 @@ function App() {
       setMessages([...next, { role: 'assistant', text: `Не удалось связаться с моделью: ${e.message}. Проверьте ключ, адрес API и подключение.`, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }), error: true }]);
     } finally { setBusy(false); }
   }
-  async function loadRepo() {
-    if (!githubToken || !gh.owner || !gh.repo) { setShowSettings(true); setShowGithub(true); return; }
-    setBusy(true);
+  async function loadRepo(repoConfig=gh, openFiles=true) {
+    if (!githubToken || !repoConfig.owner || !repoConfig.repo) { setShowSettings(true); setShowGithub(true); return; }
+    setBusy(true); setPreviewUrl(''); setPreviewHtml(''); setPreviewMode('loading'); setPreviewMessage(`Загружаю ${repoConfig.owner}/${repoConfig.repo} из GitHub…`);
     try {
-      const r = await fetch(`https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/git/trees/${encodeURIComponent(gh.branch)}?recursive=1`, { headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' } });
+      const headers = { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' };
+      const base = `https://api.github.com/repos/${encodeURIComponent(repoConfig.owner)}/${encodeURIComponent(repoConfig.repo)}`;
+      const r = await fetch(`${base}/git/trees/${encodeURIComponent(repoConfig.branch || 'main')}?recursive=1`, { headers });
       if (!r.ok) throw new Error(`GitHub API ${r.status}`);
       const data = await r.json();
       const list = (data.tree || []).filter(f => f.type === 'blob' && /\.(jsx?|tsx?|css|html|json|md|svg)$/.test(f.path)).slice(0, 40);
-      const loaded = await Promise.all(list.map(async f => { const response = await fetch(`https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(gh.branch)}`, { headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' } }); if (!response.ok) return null; const blob = await response.json(); return { path: f.path, content: new TextDecoder().decode(Uint8Array.from(atob(blob.content.replace(/\n/g, '')), c => c.charCodeAt(0))) }; }));
+      const loaded = await Promise.all(list.map(async f => { const response = await fetch(`${base}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(repoConfig.branch || 'main')}`, { headers }); if (!response.ok) return null; const blob = await response.json(); return { path: f.path, content: new TextDecoder().decode(Uint8Array.from(atob(blob.content.replace(/\n/g, '')), c => c.charCodeAt(0))) }; }));
       const projectFiles = loaded.filter(Boolean); if (!projectFiles.length) throw new Error('Не удалось загрузить текстовые файлы репозитория');
-      setFiles(projectFiles); setSelectedFile(projectFiles[0].path); setToast(`Загружено ${projectFiles.length} файлов проекта`); setMobilePanel('files');
-    } catch (e) { setToast(`GitHub: ${e.message}`); } finally { setBusy(false); }
+      let deployedUrl = '';
+      try { const pages = await fetch(`${base}/pages`, { headers }); if (pages.ok) deployedUrl = (await pages.json()).html_url || ''; } catch {}
+      const rootIndex = projectFiles.find(f => f.path.toLowerCase() === 'index.html');
+      setFiles(projectFiles); setSelectedFile(projectFiles[0].path);
+      if (deployedUrl) { setPreviewUrl(deployedUrl); setPreviewMode('deployed'); setPreviewMessage('Опубликованная GitHub Pages версия репозитория'); }
+      else if (rootIndex) {
+        setPreviewUrl('');
+        const result = buildStaticPreview(rootIndex.content, projectFiles, repoConfig.owner, repoConfig.repo, repoConfig.branch || 'main');
+        if (result.ok) { setPreviewHtml(result.html); setPreviewMode('static'); setPreviewMessage('Предпросмотр index.html из выбранного репозитория'); }
+        else { setPreviewHtml(''); setPreviewMode('build-required'); setPreviewMessage(result.reason); }
+      } else { setPreviewUrl(''); setPreviewHtml(''); setPreviewMode('missing'); setPreviewMessage('В корне репозитория не найден index.html. Для React/Vite-проекта сначала нужна сборка.'); }
+      setToast(`Загружено ${projectFiles.length} файлов проекта`); if (openFiles) setMobilePanel('files');
+    } catch (e) { setPreviewMode('error'); setPreviewMessage(`Не удалось загрузить выбранный репозиторий: ${e.message}. Проверьте доступ и попробуйте ещё раз.`); setToast(`GitHub: ${e.message}`); } finally { setBusy(false); }
   }
   async function publishChanges() {
     if (!pending?.files?.length || !githubToken || !connectedRepo) { setShowSettings(true); setShowGithub(true); return; }
@@ -203,9 +246,9 @@ function App() {
           </div>
           <div className="composer-wrap"><div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder="Опишите, что хотите изменить…" rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast('Вводите запрос обычным языком — AI подготовит код')}><Plus size={16}/></button><span className="safe-label"><LockKeyhole size={12}/> Безопасный режим</span></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">AI может ошибаться. Проверяйте предлагаемый код перед публикацией.</div></div>
         </section>
-        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Демо-превью</h3><span>Безопасный макет интерфейса</span></div></div><div className="preview-tools"><button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={()=>setToast('Предпросмотр обновится после загрузки проекта')} title="Обновить"><LoaderCircle size={15}/></button><button className="icon-btn" title="Открыть в новой вкладке"><ExternalLink size={14}/></button></div></div>
-          <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/> localhost:3000</div><MoreHorizontal size={15}/></div><div className="browser-content"><div className="site-navbar"><span className="site-logo">Orbit<span>.</span></span><div className="site-links"><span>Возможности</span><span>О проекте</span></div><button>Войти</button></div><div className="site-hero"><span className="site-eyebrow">ВАШИ ИДЕИ — БЕЗ ГРАНИЦ</span><h1>Создавайте<br/><em>что угодно.</em></h1><p>От первой идеи до готового приложения. Всё начинается с простого разговора.</p><button>Начать проект <ArrowRight size={13}/></button><div className="hero-spark">✳</div></div><div className="feature-strip"><div><i>✦</i><b>Просто</b></div><div><i>◉</i><b>Свободно</b></div><div><i>↗</i><b>Ваше</b></div></div></div></div>
-          <div className="preview-foot"><span><span className="green-dot"/> Демо-макет</span><button onClick={()=>setToast('Подключите GitHub, чтобы синхронизировать этот проект')}><GitBranch size={13}/> {gh.branch || 'main'}</button></div>
+        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools"><button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={()=>loadRepo()} title="Обновить из GitHub"><LoaderCircle size={15}/></button><button className="icon-btn" onClick={()=>previewUrl&&window.open(previewUrl,'_blank','noopener,noreferrer')} disabled={!previewUrl} title="Открыть опубликованную версию"><ExternalLink size={14}/></button></div></div>
+          <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/>{previewUrl?previewUrl.replace(/^https?:\/\//,''):previewMode==='sample'?'Локальный index.html':connectedRepo?`${gh.owner}/${gh.repo}/index.html`:'Репозиторий не загружен'}</div><MoreHorizontal size={15}/></div><div className={`browser-content ${previewHtml||previewUrl?'has-preview':'empty-preview'}`}>{previewUrl?<iframe className="live-preview-frame" src={previewUrl} title="Опубликованный предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:previewHtml?<iframe className="live-preview-frame" srcDoc={previewHtml} title="HTML предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:<div className="preview-empty"><div className="preview-empty-icon"><Code2 size={20}/></div><h3>{previewMode==='build-required'?'Нужна сборка проекта':previewMode==='loading'?'Загружаю репозиторий…':previewMode==='error'?'Не удалось загрузить проект':'Предпросмотр пока недоступен'}</h3><p>{previewMessage}</p>{connectedRepo&&previewMode!=='loading'&&<button onClick={loadRepo}><Cloud size={14}/> Проверить репозиторий</button>}</div>}</div></div>
+          <div className="preview-foot"><span><span className={['build-required','missing','error'].includes(previewMode)?'amber-dot':'green-dot'}/>{previewMode==='deployed'?'Опубликовано · GitHub Pages':previewMode==='static'?'index.html из репозитория':previewMode==='sample'?'Пример проекта':previewMode==='build-required'?'Требуется сборка':previewMode==='missing'?'Нет index.html':previewMode==='loading'?'Загрузка…':previewMode==='error'?'Ошибка загрузки':'Предпросмотр'}</span><button onClick={()=>connectedRepo&&setMobilePanel('files')}><GitBranch size={13}/> {gh.branch || 'main'}</button></div>
           <div className="activity-card"><div className="activity-title"><span><Activity size={14}/> Активность</span><button onClick={()=>setToast('Последние изменения проекта появятся здесь')}><MoreHorizontal size={17}/></button></div><div className="activity-empty"><div className="activity-symbol"><GitPullRequest size={16}/></div><p>Здесь появятся ваши изменения</p><small>Каждый одобренный коммит будет в истории</small></div></div>
           <div className="publish-card"><div className="publish-card-top"><span className="publish-icon"><Github size={15}/></span><span><b>Ваш код. Ваш репозиторий.</b><small>AI не публикует без вашего согласия</small></span></div><button className="publish-card-button" onClick={()=>connectedRepo ? loadRepo() : (setShowSettings(true), setShowGithub(true))}>{connectedRepo?'Синхронизировать проект':'Подключить GitHub'} <ArrowRight size={14}/></button></div>
         </section>
