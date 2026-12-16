@@ -1,19 +1,21 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Browser } from '@capacitor/browser';
-import { FileOpener } from '@capacitor-community/file-opener';
-import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Cloud, Code2, Command, Download, ExternalLink, Eye, EyeOff, FileCode2, FilePlus2, GitBranch, Github, GitPullRequest, History, KeyRound, LoaderCircle, LockKeyhole, Menu, MessageSquare, MoreHorizontal, Plus, RefreshCw, Rocket, Send, Settings2, ShieldCheck, Sparkles, TerminalSquare, Trash2, X, Zap } from 'lucide-react';
 import './style.css';
 import { githubRequest, fetchGithubRepos } from './github-client.js';
 import { extractModelIds } from './models.js';
 import { isNearBottom, scrollToBottom } from './chat-scroll.js';
+import { createUpdater } from './updater.js';
 
 const defaults = { provider: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' };
 const appVersion = import.meta.env.VITE_APP_VERSION || '0.1.0';
 const latestReleaseManifestUrl='https://github.com/AlfaGideon/konstTGminiapp2/releases/download/latest/latest.json';
 const latestReleaseApkUrl='https://github.com/AlfaGideon/konstTGminiapp2/releases/download/latest/app-latest.apk';
+const UpdateInstaller = registerPlugin('UpdateInstaller');
+const updater = createUpdater({isAndroid:()=>Capacitor.getPlatform()==='android', isAvailable:()=>Capacitor.isPluginAvailable('UpdateInstaller'), filesystem:Filesystem, installer:UpdateInstaller, cacheDirectory:Directory.Cache, url:latestReleaseApkUrl});
 function compareVersions(left,right){const a=String(left).replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0),b=String(right).replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);for(let i=0;i<Math.max(a.length,b.length);i++){if((a[i]||0)!==(b[i]||0))return(a[i]||0)>(b[i]||0)?1:-1;}return 0;}
 async function mapLimit(items,limit,worker){const results=new Array(items.length);let next=0;await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(true){const index=next++;if(index>=items.length)return;try{results[index]=await worker(items[index],index);}catch{results[index]=null;}}}));return results;}
 function providerHttpError(status, detail='') {
@@ -392,26 +394,24 @@ function App() {
       }else{const message=`Установлена актуальная версия ${appVersion}`;setUpdateInfo({state:'current',message});if(showMessage)setToast(message);}
     }catch(e){const message=`Не удалось проверить номер версии (${e.message}). Можно скачать последний APK напрямую.`;setUpdateInfo({state:'error',message,apkUrl:latestReleaseApkUrl});if(showMessage)setToast(message);}
   }
-  async function downloadAndInstallUpdate(url=updateInfo.apkUrl||latestReleaseApkUrl){
-    if(!Capacitor.isNativePlatform()){window.location.assign(url);return;}
-    let progressListener;
-    setUpdateProgress(0);setUpdateInfo({state:'downloading',message:'Скачиваю APK во внутреннее хранилище…'});
-    try{
-      progressListener=await Filesystem.addListener('progress',event=>{
-        const percent=event.contentLength>0?Math.min(100,Math.floor(event.bytes/event.contentLength*100)):0;
-        setUpdateProgress(percent);setUpdateInfo({state:'downloading',message:percent?`Загрузка APK… ${percent}%`:'Загрузка APK…'});
+  async function downloadAndInstallUpdate(useCached=false){
+    setUpdateProgress(0);
+    setUpdateInfo(previous=>({...previous,state:useCached?'installing':'downloading',message:useCached?'Открываю системный установщик…':'Скачиваю APK в кеш приложения…'}));
+    try {
+      const result = useCached ? await updater.installCached() : await updater.downloadAndInstall(percent=>{
+        setUpdateProgress(percent);
+        setUpdateInfo(previous=>({...previous,state:'downloading',message:percent?`Загрузка APK… ${percent}%`:'Загрузка APK в кеш приложения…'}));
       });
-      await Filesystem.downloadFile({url,path:'app-latest.apk',directory:Directory.Cache,progress:true,connectTimeout:20000,readTimeout:120000});
-      const file=await Filesystem.stat({path:'app-latest.apk',directory:Directory.Cache});
-      if(file.size<100000)throw new Error('Файл слишком мал и не похож на APK; загрузка могла быть прервана.');
-      const {uri}=await Filesystem.getUri({path:'app-latest.apk',directory:Directory.Cache});
-      setUpdateInfo({state:'installing',message:'APK скачан. Открыл системное подтверждение установки Android.'});
-      await FileOpener.open({filePath:uri,contentType:'application/vnd.android.package-archive',openWithDefault:true});
-    }catch(e){
-      const detail=e?.message||'Не удалось скачать или открыть установщик';
-      setUpdateInfo({state:'error',apkUrl:latestReleaseApkUrl,message:`${detail}. Проверьте подключение и разрешение «Установка неизвестных приложений».`});
+      if (result.status === 'permission_required') {
+        setUpdateInfo(previous=>({...previous,state:'permission',message:'Разрешите установку из этого приложения в настройках Android, вернитесь и нажмите «Установить из кеша».'}));
+      } else if (result.status === 'opened') {
+        setUpdateInfo(previous=>({...previous,state:'installing',message:'Открыт системный установщик Android. Подтвердите обновление.'}));
+      } else throw new Error('Установщик не подтвердил запуск.');
+    } catch(e) {
+      const detail=e?.message||'Не удалось скачать или установить APK';
+      setUpdateInfo(previous=>({...previous,state:'error',message:detail}));
       setToast(`Обновление: ${detail}`);
-    }finally{if(progressListener)await progressListener.remove().catch(()=>{});}
+    }
   }
   function invalidateApiStatus(clearModels=false) { setApiStatus({ state: 'unverified', message: 'Настройки изменены — проверьте подключение заново' }); if(clearModels){modelRequestId.current++;setModelCatalog([]);setModelSearch('');setModelListStatus({state:'idle',message:'Модели загрузятся из API без генерации токенов'});} }
   function chooseChatModel(value){
@@ -558,7 +558,7 @@ function App() {
     <button className="project-row" onClick={()=>setMobilePanel('files')}><span className="project-icon"><Code2 size={16}/></span><span className="project-label"><strong>{activeChat?.projectName||'Orbit'}</strong><small>{activeChat?.project?.owner?`${activeChat.project.owner}/${activeChat.project.repo}`:'Локальный проект Orbit'}</small></span><ChevronDown size={15} className="muted-icon"/></button>
     <div className="side-label history-label">ИСТОРИЯ <button className="tiny-add" onClick={startNew}><Plus size={14}/></button></div>
     <div className="history-list">{[...chatState.sessions].sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0)).map(session=><button key={session.id} className={`history-item ${session.id===chatState.activeId?'active':''}`} onClick={()=>selectChat(session.id)} title={`${session.projectName} · ${session.title}`}><MessageSquare size={14}/><span>{session.projectName}: {session.title}</span>{session.id===chatState.activeId&&<span className="history-dot"/>}</button>)}</div>
-    <div className="side-bottom"><div className={`update-card ${updateInfo.state}`}><div className="update-card-copy"><RefreshCw size={15}/><span><b>Обновления приложения</b><small>{updateInfo.message}</small></span></div>{updateInfo.state==='available'?<button onClick={()=>downloadAndInstallUpdate()}><Download size={13}/> Скачать и установить {updateInfo.version}</button>:updateInfo.state==='error'?<div className="update-actions"><button onClick={()=>downloadAndInstallUpdate()}><Download size={13}/> Скачать и установить APK</button><button onClick={()=>checkForUpdates(true)} title="Повторить проверку"><RefreshCw size={13}/></button></div>:updateInfo.state==='downloading'?<button disabled><LoaderCircle className="spin" size={13}/> Скачивание {updateProgress}%</button>:updateInfo.state==='installing'?<button onClick={()=>checkForUpdates(true)}><Check size={13}/> Проверить после установки</button>:<button onClick={()=>checkForUpdates(true)} disabled={updateInfo.state==='checking'}>{updateInfo.state==='checking'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Проверить</button>}{['available','error'].includes(updateInfo.state)&&<small className="update-install-note">APK скачивается внутри приложения; затем Android покажет подтверждение установки.</small>}</div><div className="storage-note"><ShieldCheck size={16}/><span><b>Ваш код под контролем</b><small>Перед публикацией вы проверяете каждое изменение.</small></span></div><button className="profile-row" onClick={()=>{setMobileMenu(false);setShowSettings(true);setShowApi(true)}}><div className="avatar">С</div><span><b>Настройки AI-модели</b><small>API-адрес · модель · ключ</small></span><MoreHorizontal size={18}/></button></div>
+    <div className="side-bottom"><div className={`update-card ${updateInfo.state}`}><div className="update-card-copy"><RefreshCw size={15}/><span><b>Обновления приложения</b><small>{updateInfo.message}</small></span></div>{updateInfo.state==='available'?<button onClick={()=>downloadAndInstallUpdate(false)}><Download size={13}/> Скачать и установить {updateInfo.version}</button>:updateInfo.state==='error'?<div className="update-actions"><button onClick={()=>downloadAndInstallUpdate(false)}><Download size={13}/> Скачать и установить APK</button><button onClick={()=>checkForUpdates(true)} title="Повторить проверку"><RefreshCw size={13}/></button></div>:updateInfo.state==='downloading'?<button disabled><LoaderCircle className="spin" size={13}/> Скачивание {updateProgress}%</button>:updateInfo.state==='permission'?<button onClick={()=>downloadAndInstallUpdate(true)}><Download size={13}/> Установить из кеша</button>:updateInfo.state==='installing'?<button onClick={()=>downloadAndInstallUpdate(true)}><Download size={13}/> Повторить установку из кеша</button>:<button onClick={()=>checkForUpdates(true)} disabled={updateInfo.state==='checking'}>{updateInfo.state==='checking'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Проверить</button>}{['available','error','permission','installing'].includes(updateInfo.state)&&<small className="update-install-note">APK скачивается внутри приложения; затем Android покажет подтверждение установки.</small>}</div><div className="storage-note"><ShieldCheck size={16}/><span><b>Ваш код под контролем</b><small>Перед публикацией вы проверяете каждое изменение.</small></span></div><button className="profile-row" onClick={()=>{setMobileMenu(false);setShowSettings(true);setShowApi(true)}}><div className="avatar">С</div><span><b>Настройки AI-модели</b><small>API-адрес · модель · ключ</small></span><MoreHorizontal size={18}/></button></div>
   </aside>;
   return <div className="app-frame">
     <Sidebar/>{mobileMenu && <button className="scrim" onClick={()=>setMobileMenu(false)} aria-label="Закрыть меню"/>}
