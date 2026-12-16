@@ -1,14 +1,16 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Browser } from '@capacitor/browser';
+import { Clipboard } from '@capacitor/clipboard';
 import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
-import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Cloud, Code2, Command, Download, ExternalLink, Eye, EyeOff, FileCode2, FilePlus2, GitBranch, Github, GitPullRequest, History, KeyRound, LoaderCircle, LockKeyhole, Menu, MessageSquare, MoreHorizontal, Plus, RefreshCw, Rocket, Send, Settings2, ShieldCheck, Sparkles, TerminalSquare, Trash2, X, Zap } from 'lucide-react';
+import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Cloud, Code2, Command, Copy, Download, ExternalLink, Eye, EyeOff, FileCode2, FilePlus2, GitBranch, Github, GitPullRequest, History, KeyRound, LoaderCircle, LockKeyhole, Menu, MessageSquare, MoreHorizontal, Plus, RefreshCw, Rocket, Send, Settings2, ShieldCheck, Sparkles, TerminalSquare, Trash2, X, Zap } from 'lucide-react';
 import './style.css';
 import { githubRequest, fetchGithubRepos } from './github-client.js';
 import { extractModelIds } from './models.js';
 import { isNearBottom, scrollToBottom } from './chat-scroll.js';
 import { createUpdater } from './updater.js';
+import { copyMessageText } from './clipboard.js';
 
 const defaults = { provider: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' };
 const appVersion = import.meta.env.VITE_APP_VERSION || '0.1.0';
@@ -169,6 +171,14 @@ function App() {
     if (stickToBottom.current) scrollToBottom(node);
     setShowScrollBottom(!isNearBottom(node));
   }, [chatState.activeId, chatMessages, busy, mobilePanel]);
+  async function copyMessage(text) {
+    try {
+      await copyMessageText(text, {isNative:()=>Capacitor.isNativePlatform(), nativeClipboard:Clipboard, browserClipboard:navigator.clipboard, documentRef:document});
+      setToast('Сообщение скопировано');
+    } catch {
+      setToast('Не удалось скопировать сообщение. Проверьте доступ к буферу обмена.');
+    }
+  }
   function handleMessagesScroll(event) {
     const nearBottom = isNearBottom(event.currentTarget);
     stickToBottom.current = nearBottom;
@@ -576,7 +586,7 @@ function App() {
         <section className="conversation-panel"><div className="chat-head"><div><span className="ai-badge"><Sparkles size={14}/></span><div><h2>AI-конструктор</h2><p>{activeChat?.title||'Новый чат'}</p></div></div><div className="chat-head-actions"><span className="model-tag" title={apiStatus.message}><span className={`model-dot ${apiStatus.state}`}/>{config.model}</span><button className="icon-btn" onClick={()=>setShowSettings(true)} title="Настройки модели"><MoreHorizontal size={18}/></button></div></div>
           <div className="messages" id="messages" ref={messagesRef} onScroll={handleMessagesScroll} tabIndex={0} aria-label="Сообщения чата">
             {chatMessages.length===0 && <div className="welcome"><div className="welcome-orbit"><span/><Sparkles size={19}/></div><span className="eyebrow">{chatMode==='agent'?'ПРОФЕССИОНАЛЬНЫЙ РЕЖИМ АГЕНТА':chatMode==='plan'?'РЕЖИМ ПЛАНИРОВАНИЯ':'СВОБОДНОЕ ОБЩЕНИЕ'}</span><h1>{chatMode==='agent'?<>Что нужно<br/><em>реализовать?</em></>:chatMode==='plan'?<>С чего<br/><em>начнём?</em></>:<>О чём<br/><em>поговорим?</em></>}</h1><p>{chatMode==='agent'?'Опишите задачу. Агент изучит файлы проекта и подготовит цельное решение для вашей проверки.':chatMode==='plan'?'Опишите цель — составлю пошаговый план с рисками и проверками, не меняя код.':'Задавайте вопросы, разбирайтесь в идеях и обсуждайте проект без изменения файлов.'}</p><div className="suggestions"><button onClick={()=>sendMessage(chatMode==='agent'?'Изучи проект, найди самое важное улучшение и подготовь его как набор изменений.':chatMode==='plan'?'Составь план улучшения проекта: цель, этапы, риски и проверки.':'Объясни, как устроен текущий проект и с чего начать работу.')}><Sparkles size={14}/>{chatMode==='agent'?'Проанализировать и улучшить проект':chatMode==='plan'?'Составить план работы':'Объяснить структуру проекта'}<ArrowRight size={13}/></button><button onClick={()=>sendMessage(chatMode==='agent'?'Проверь адаптивность проекта и подготовь необходимые исправления.':chatMode==='plan'?'Составь план улучшения мобильной версии с этапами и критериями готовности.':'Как лучше адаптировать проект для мобильных устройств?')}><Zap size={14}/>{chatMode==='agent'?'Улучшить мобильную версию':chatMode==='plan'?'План мобильной версии':'Обсудить мобильную версию'}<ArrowRight size={13}/></button></div><div className="trust-note"><LockKeyhole size={13}/>{chatMode==='agent'?'Все изменения сначала появятся на проверку':'Файлы проекта не изменяются в этом режиме'}</div></div>}
-            {chatMessages.map((m,i)=><div className={`message ${m.role} ${m.error?'error':''}`} key={i}><div className="message-icon">{m.role==='assistant'?<Sparkles size={14}/>:<span>С</span>}</div><div className="message-content"><div className="message-meta"><b>{m.role==='assistant'?'Сборка AI':'Вы'}</b><span>{m.time}</span></div><p>{m.text}</p>{m.files?.length>0&&<div className="changed-card"><div className="changed-title"><span><FileCode2 size={14}/> Изменения готовы</span><small>{m.files.length} файла</small></div>{m.files.map(f=><button key={f} className="changed-file" onClick={()=>{setSelectedFile(f);setMobilePanel('files')}}>{iconFor(f.split('/').at(-1))}<span>{f}</span><span className="diff-count">+{pending?.files?.find(x=>x.path===f)?.content?.split('\n').length || 12}</span></button>)}<div className="review-hint"><ShieldCheck size={13}/> Проверьте код перед публикацией</div></div>}{m.error&&<button className="retry-button" onClick={()=>sendMessage('Повтори последнее действие')}>Повторить</button>}</div></div>)}
+            {chatMessages.map((m,i)=><div className={`message ${m.role} ${m.error?'error':''}`} key={i}><div className="message-icon">{m.role==='assistant'?<Sparkles size={14}/>:<span>С</span>}</div><div className="message-content"><div className="message-meta"><b>{m.role==='assistant'?'Сборка AI':'Вы'}</b><span>{m.time}</span></div><p>{m.text}</p>{typeof m.text==='string'&&m.text.length>0&&<button className="copy-message" onClick={()=>copyMessage(m.text)} aria-label={m.role==='assistant'?'Скопировать ответ AI':'Скопировать ваше сообщение'} title="Скопировать сообщение"><Copy size={14}/><span>Копировать</span></button>}{m.files?.length>0&&<div className="changed-card"><div className="changed-title"><span><FileCode2 size={14}/> Изменения готовы</span><small>{m.files.length} файла</small></div>{m.files.map(f=><button key={f} className="changed-file" onClick={()=>{setSelectedFile(f);setMobilePanel('files')}}>{iconFor(f.split('/').at(-1))}<span>{f}</span><span className="diff-count">+{pending?.files?.find(x=>x.path===f)?.content?.split('\n').length || 12}</span></button>)}<div className="review-hint"><ShieldCheck size={13}/> Проверьте код перед публикацией</div></div>}{m.error&&<button className="retry-button" onClick={()=>sendMessage('Повтори последнее действие')}>Повторить</button>}</div></div>)}
             {busy&&<div className="message assistant"><div className="message-icon"><Sparkles size={14}/></div><div className="thinking"><span className="thinking-dots"><i/><i/><i/></span><span>Анализирую проект и готовлю решение…</span></div></div>}
             <div className="bottom-anchor"/>
           </div>
