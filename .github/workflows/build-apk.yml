@@ -148,7 +148,12 @@ jobs:
           ./gradlew --no-daemon $tasks --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            detail=$(tail -n 18 /tmp/gradle-build.log | tr '\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')
+            echo "Initial Gradle build failed; retrying once in case dependency downloads failed transiently."
+            ./gradlew --no-daemon $tasks --stacktrace --console=plain 2>&1 | tee /tmp/gradle-retry.log
+            status=${PIPESTATUS[0]}
+          fi
+          if [ "$status" -ne 0 ]; then
+            detail=$(grep -iE 'What went wrong|Could not|Caused by:|Failed to|Received status|Error while|Execution failed' /tmp/gradle-retry.log | head -n 20 | tr '\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')
             echo "::error title=Gradle build details::${detail:0:3500}"
           fi
           exit "$status"
