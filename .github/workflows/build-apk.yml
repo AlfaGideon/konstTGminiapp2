@@ -138,7 +138,7 @@ jobs:
           ./gradlew --no-daemon $tasks --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            detail=$(tail -n 18 /tmp/gradle-build.log | tr '\\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')
+            detail=$(tail -n 18 /tmp/gradle-build.log | tr '\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')
             echo "::error title=Gradle build details::${detail:0:3500}"
           fi
           exit "$status"
@@ -178,4 +178,19 @@ jobs:
             gh release upload "$tag" "$apk" --clobber
           else
             gh release create "$tag" "$apk" --target "$GITHUB_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
+          fi
+          cp "$apk" "$RUNNER_TEMP/app-latest.apk"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          manifest={
+              'version':os.environ['APP_VERSION'],
+              'apkUrl':'https://github.com/AlfaGideon/konstTGminiapp2/releases/download/latest/app-latest.apk'
+          }
+          Path(os.environ['RUNNER_TEMP'],'latest.json').write_text(json.dumps(manifest,separators=(',',':'))+'\n')
+          PY
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest "$RUNNER_TEMP/app-latest.apk" "$RUNNER_TEMP/latest.json" --clobber
+          else
+            gh release create latest "$RUNNER_TEMP/app-latest.apk" "$RUNNER_TEMP/latest.json" --target "$GITHUB_SHA" --title "Последняя версия приложения" --notes "Стабильные ссылки для проверки и загрузки обновления."
           fi

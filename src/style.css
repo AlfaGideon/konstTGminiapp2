@@ -162,3 +162,4 @@
 .model-search{margin:0 0 7px;height:33px!important;padding:0 9px!important;font-size:9px!important;}
 .model-input-row .model-select{min-width:0;flex:1;height:36px;}
 .model-input-row .model-select option{max-width:80vw;white-space:normal;}
+.update-actions{display:flex;gap:6px;margin-top:9px}.update-actions button{height:29px;display:flex;align-items:center;justify-content:center;gap:6px;border:1px solid #514664;border-radius:6px;background:#2b2634;color:#d7c5ff;font-size:8px}.update-actions button:first-child{flex:1}.update-actions button:last-child{width:30px}.preview-index-select{max-width:112px;height:23px;padding:0 5px;border:1px solid #383542;border-radius:5px;background:#201f27;color:#c9c5d2;font-size:7px}

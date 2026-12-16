@@ -7,7 +7,10 @@ import './style.css';
 
 const defaults = { provider: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' };
 const appVersion = import.meta.env.VITE_APP_VERSION || '0.1.0';
+const latestReleaseManifestUrl='https://github.com/AlfaGideon/konstTGminiapp2/releases/download/latest/latest.json';
+const latestReleaseApkUrl='https://github.com/AlfaGideon/konstTGminiapp2/releases/download/latest/app-latest.apk';
 function compareVersions(left,right){const a=String(left).replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0),b=String(right).replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);for(let i=0;i<Math.max(a.length,b.length);i++){if((a[i]||0)!==(b[i]||0))return(a[i]||0)>(b[i]||0)?1:-1;}return 0;}
+async function mapLimit(items,limit,worker){const results=new Array(items.length);let next=0;await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(true){const index=next++;if(index>=items.length)return;try{results[index]=await worker(items[index],index);}catch{results[index]=null;}}}));return results;}
 function providerHttpError(status, detail='') {
   const e=new Error();e.status=status;
   if(status===401){e.title='API-ключ отклонён';e.message='Провайдер вернул 401 — ключ неверный, отозван или не от этого сервиса. Вставьте действующий ключ целиком без префикса Bearer и пробелов.';}
@@ -103,6 +106,7 @@ function App() {
   const [previewHtml, setPreviewHtml] = useState(initialFiles.find(f=>f.path==='index.html')?.content || '');
   const [previewUrl, setPreviewUrl] = useState('');
   const [previewPath, setPreviewPath] = useState('index.html');
+  const [previewIndexOptions, setPreviewIndexOptions] = useState([]);
   const [previewMode, setPreviewMode] = useState('sample');
   const [previewMessage, setPreviewMessage] = useState('Демонстрационная страница локального проекта');
   const [message, setMessage] = useState('');
@@ -203,21 +207,26 @@ function App() {
     }catch(e){setModelListStatus({state:'error',message:e.message||'Не удалось загрузить модели'});}
   }
   async function checkForUpdates(showMessage=true) {
-    setUpdateInfo({state:'checking',message:'Проверяю GitHub Releases…'});
+    setUpdateInfo({state:'checking',message:'Проверяю версию по прямому манифесту…'});
     try {
-      const response=await fetch('https://api.github.com/repos/AlfaGideon/konstTGminiapp2/releases/latest',{headers:{Accept:'application/vnd.github+json'}});
-      if(response.status===404){const message='Релиз с обновлением пока не опубликован';setUpdateInfo({state:'none',message});if(showMessage)setToast(message);return;}
-      if(!response.ok)throw new Error(`GitHub API ${response.status}`);
-      const release=await response.json(),version=(release.tag_name||'').replace(/^v/i,'');
-      if(!version)throw new Error('Не удалось определить версию релиза');
-      const apk=(release.assets||[]).find(asset=>asset.name.toLowerCase().endsWith('.apk'));
+      let status,payload;
+      if(Capacitor.isNativePlatform()){
+        const response=await CapacitorHttp.get({url:latestReleaseManifestUrl,headers:{Accept:'application/json'},connectTimeout:12000,readTimeout:20000});
+        status=response.status;payload=typeof response.data==='string'?JSON.parse(response.data):response.data;
+      }else{
+        const response=await fetch(latestReleaseManifestUrl,{headers:{Accept:'application/json'}});
+        status=response.status;payload=await response.json();
+      }
+      if(status<200||status>=300)throw new Error(`сервер обновлений вернул ${status}`);
+      const version=String(payload?.version||'').replace(/^v/i,'');
+      if(!version)throw new Error('манифест не содержит номер версии');
+      const apkUrl=typeof payload?.apkUrl==='string'&&payload.apkUrl.startsWith('https://')?payload.apkUrl:latestReleaseApkUrl;
       if(compareVersions(version,appVersion)>0){
-        if(!apk)throw new Error(`В релизе ${version} не найден APK`);
-        const message=`Доступна версия ${version}`;setUpdateInfo({state:'available',version,url:release.html_url,apkUrl:apk.browser_download_url,message});if(showMessage)setToast(`${message}. Скачайте APK и подтвердите установку Android.`);
+        const message=`Доступна версия ${version}`;setUpdateInfo({state:'available',version,apkUrl,message});if(showMessage)setToast(`${message}. Скачайте APK и подтвердите установку Android.`);
       }else{const message=`Установлена актуальная версия ${appVersion}`;setUpdateInfo({state:'current',message});if(showMessage)setToast(message);}
-    }catch(e){const message=`Проверка обновлений не удалась: ${e.message}`;setUpdateInfo({state:'error',message});if(showMessage)setToast(message);}
+    }catch(e){const message=`Не удалось проверить номер версии (${e.message}). Можно скачать последний APK напрямую.`;setUpdateInfo({state:'error',message,apkUrl:latestReleaseApkUrl});if(showMessage)setToast(message);}
   }
-  async function openUpdatePage(){if(!updateInfo.url)return;try{await Browser.open({url:updateInfo.url});}catch{window.open(updateInfo.url,'_blank','noopener,noreferrer');}}
+  async function openUpdateApk(url=updateInfo.apkUrl||latestReleaseApkUrl){try{await Browser.open({url});}catch{window.open(url,'_blank','noopener,noreferrer');}}
   function invalidateApiStatus(clearModels=false) { setApiStatus({ state: 'unverified', message: 'Настройки изменены — проверьте подключение заново' }); if(clearModels){setModelCatalog([]);setModelSearch('');setModelListStatus({state:'idle',message:'Модели загрузятся из API без генерации токенов'});} }
   function handleApiKeyChange(value){const key=value.trim().replace(/^Bearer\s+/i,'');setApiKey(key);invalidateApiStatus(true);if(key.startsWith('sk-lch-')&&config.provider!=='Lachuga'){setConfig({...config,provider:'Lachuga',baseUrl:'https://lachuga.shop/api/llm/v1',model:''});setToast('Шлюз Lachuga распознан; после сохранения автоматически загрузим модели.');}}
   async function testApiConnection(){await loadAvailableModels();}
@@ -256,35 +265,60 @@ function App() {
   }
   async function loadRepo(repoConfig=gh, openFiles=true) {
     if (!githubToken || !repoConfig.owner || !repoConfig.repo) { setShowSettings(true); setShowGithub(true); return; }
-    setBusy(true); setPreviewUrl(''); setPreviewHtml(''); setPreviewPath(''); setPreviewMode('loading'); setPreviewMessage(`Загружаю ${repoConfig.owner}/${repoConfig.repo} из GitHub…`);
+    setBusy(true); setPreviewUrl(''); setPreviewHtml(''); setPreviewPath(''); setPreviewIndexOptions([]); setPreviewMode('loading'); setPreviewMessage(`Загружаю ${repoConfig.owner}/${repoConfig.repo} из GitHub…`);
     try {
       const headers = { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' };
       const base = `https://api.github.com/repos/${encodeURIComponent(repoConfig.owner)}/${encodeURIComponent(repoConfig.repo)}`;
       const r = await fetch(`${base}/git/trees/${encodeURIComponent(repoConfig.branch || 'main')}?recursive=1`, { headers });
       if (!r.ok) throw new Error(`GitHub API ${r.status}`);
       const data = await r.json();
-      const textFiles=(data.tree||[]).filter(f=>f.type==='blob'&&/\.(jsx?|tsx?|css|html|json|md|svg)$/i.test(f.path));
+      let treeEntries=data.tree||[];
+      if(data.truncated){
+        const pending=treeEntries.filter(item=>item.type==='tree'&&!item.path.includes('/')).map(item=>({sha:item.sha,path:item.path}));
+        const visited=new Set();let subtreeCount=0;
+        while(pending.length&&subtreeCount<500){
+          const batch=pending.splice(0,3).filter(item=>!visited.has(item.sha));
+          if(!batch.length)continue;
+          batch.forEach(item=>visited.add(item.sha));subtreeCount+=batch.length;
+          const found=await mapLimit(batch,3,async item=>{const response=await fetch(`${base}/git/trees/${encodeURIComponent(item.sha)}?recursive=1`,{headers});if(!response.ok)return null;return {parent:item.path,data:await response.json()};});
+          for(const subtree of found.filter(Boolean)){
+            const children=subtree.data.tree||[];
+            treeEntries.push(...children.map(item=>({...item,path:`${subtree.parent}/${item.path}`})));
+            if(subtree.data.truncated)pending.push(...children.filter(item=>item.type==='tree'&&!item.path.includes('/')).map(item=>({sha:item.sha,path:`${subtree.parent}/${item.path}`})));
+          }
+        }
+      }
+      treeEntries=[...new Map(treeEntries.map(item=>[item.path,item])).values()];
+      const textFiles=treeEntries.filter(f=>f.type==='blob'&&/\.(jsx?|tsx?|css|html|json|md|svg)$/i.test(f.path));
       const indexPaths=textFiles.filter(f=>/(^|\/)index\.html$/i.test(f.path));
       const rankIndex=(path)=>{const p=path.toLowerCase();if(/(^|\/)(dist|build|out)\//.test(p))return 0;if(p==='index.html')return 1;if(/(^|\/)apps\/[^/]+\/index\.html$/.test(p))return 2;return 3;};
       indexPaths.sort((a,b)=>rankIndex(a.path)-rankIndex(b.path)||a.path.split('/').length-b.path.split('/').length||a.path.localeCompare(b.path));
-      const primaryIndex=indexPaths[0];
-      const indexDir=primaryIndex?.path.includes('/')?primaryIndex.path.split('/').slice(0,-1).join('/')+'/':'';
-      const list=[...indexPaths,...textFiles.filter(f=>!indexPaths.includes(f)).sort((a,b)=>{const aNear=indexDir&&a.path.startsWith(indexDir)?0:1,bNear=indexDir&&b.path.startsWith(indexDir)?0:1;return aNear-bNear;})].slice(0,80);
-      const loaded = await Promise.all(list.map(async f => { const response = await fetch(`${base}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(repoConfig.branch || 'main')}`, { headers }); if (!response.ok) return null; const blob = await response.json(); if(!blob.content)return null; return { path: f.path, content: new TextDecoder().decode(Uint8Array.from(atob(blob.content.replace(/\n/g, '')), c => c.charCodeAt(0))) }; }));
+      const candidateIndexes=indexPaths.slice(0,10);
+      const candidateDirs=candidateIndexes.map(item=>item.path.includes('/')?item.path.split('/').slice(0,-1).join('/')+'/':'');
+      const nearScore=path=>candidateDirs.reduce((best,dir)=>dir&&path.startsWith(dir)?Math.min(best,dir.length):best,Number.MAX_SAFE_INTEGER);
+      const list=[...candidateIndexes,...textFiles.filter(f=>!candidateIndexes.includes(f)).sort((a,b)=>nearScore(a.path)-nearScore(b.path)||a.path.localeCompare(b.path))].slice(0,40);
+      const loaded = await mapLimit(list,4,async f => { const response = await fetch(`${base}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(repoConfig.branch || 'main')}`, { headers }); if (!response.ok) return null; const blob = await response.json(); if(!blob.content)return null; return { path: f.path, content: new TextDecoder().decode(Uint8Array.from(atob(blob.content.replace(/\n/g, '')), c => c.charCodeAt(0))) }; });
       const projectFiles = loaded.filter(Boolean); if (!projectFiles.length) throw new Error('Не удалось загрузить текстовые файлы репозитория');
       let deployedUrl = '';
       try { const pages = await fetch(`${base}/pages`, { headers }); if (pages.ok) deployedUrl = (await pages.json()).html_url || ''; } catch {}
       const rootIndex = projectFiles.filter(f=>/(^|\/)index\.html$/i.test(f.path)).sort((a,b)=>{const rank=p=>{p=p.toLowerCase();if(/(^|\/)(dist|build|out)\//.test(p))return 0;if(p==='index.html')return 1;if(/(^|\/)apps\/[^/]+\/index\.html$/.test(p))return 2;return 3;};return rank(a.path)-rank(b.path)||a.path.split('/').length-b.path.split('/').length||a.path.localeCompare(b.path);})[0];
-      setFiles(projectFiles); setSelectedFile(projectFiles[0].path);
+      setFiles(projectFiles); setSelectedFile(projectFiles[0].path); setPreviewIndexOptions(projectFiles.filter(f=>/(^|\/)index\.html$/i.test(f.path)).map(f=>f.path));
       if (deployedUrl) { setPreviewUrl(deployedUrl); setPreviewMode('deployed'); setPreviewMessage('Опубликованная GitHub Pages версия репозитория'); }
       else if (rootIndex) {
-        setPreviewUrl('');
+        setPreviewUrl(''); setPreviewPath(rootIndex.path);
         const result = buildStaticPreview(rootIndex.content, projectFiles, repoConfig.owner, repoConfig.repo, repoConfig.branch || 'main', rootIndex.path);
         if (result.ok) { setPreviewHtml(result.html); setPreviewPath(rootIndex.path); setPreviewMode('static'); setPreviewMessage(`Предпросмотр ${rootIndex.path} из выбранного репозитория`); }
         else { setPreviewHtml(''); setPreviewMode('build-required'); setPreviewMessage(result.reason); }
       } else { setPreviewUrl(''); setPreviewHtml(''); setPreviewMode('missing'); setPreviewMessage('В репозитории не найден index.html ни в корне, ни во вложенных папках. Для React/Vite-проекта сначала нужна сборка.'); }
       setToast(`Загружено ${projectFiles.length} файлов проекта`); if (openFiles) setMobilePanel('files');
     } catch (e) { setPreviewMode('error'); setPreviewMessage(`Не удалось загрузить выбранный репозиторий: ${e.message}. Проверьте доступ и попробуйте ещё раз.`); setToast(`GitHub: ${e.message}`); } finally { setBusy(false); }
+  }
+  function selectRepoPreview(path){
+    const entry=files.find(file=>file.path===path);if(!entry)return;
+    const result=buildStaticPreview(entry.content,files,gh.owner,gh.repo,gh.branch||'main',entry.path);
+    setPreviewUrl('');setPreviewPath(entry.path);
+    if(result.ok){setPreviewHtml(result.html);setPreviewMode('static');setPreviewMessage(`Предпросмотр ${entry.path} из выбранного репозитория`);}
+    else{setPreviewHtml('');setPreviewMode('build-required');setPreviewMessage(result.reason);}
   }
   async function publishChanges() {
     if (!pending?.files?.length || !githubToken || !connectedRepo) { setShowSettings(true); setShowGithub(true); return; }
@@ -315,7 +349,7 @@ function App() {
     <button className="project-row" onClick={()=>setMobilePanel('files')}><span className="project-icon"><Code2 size={16}/></span><span className="project-label"><strong>Orbit</strong><small>{connectedRepo ? `${gh.owner}/${gh.repo}` : 'Локальный проект'}</small></span><ChevronDown size={15} className="muted-icon"/></button>
     <div className="side-label history-label">ИСТОРИЯ <button className="tiny-add" onClick={startNew}><Plus size={14}/></button></div>
     <div className="history-list"><button className="history-item active"><MessageSquare size={14}/><span>Блок с возможностями</span><span className="history-dot"/></button><button className="history-item" onClick={()=>setToast('История появится после сохранения чата')}><MessageSquare size={14}/><span>Первые шаги с проектом</span></button></div>
-    <div className="side-bottom"><div className={`update-card ${updateInfo.state}`}><div className="update-card-copy"><RefreshCw size={15}/><span><b>Обновления приложения</b><small>{updateInfo.message}</small></span></div>{updateInfo.state==='available'?<button onClick={openUpdatePage}><Download size={13}/> Скачать {updateInfo.version}</button>:<button onClick={()=>checkForUpdates(true)} disabled={updateInfo.state==='checking'}>{updateInfo.state==='checking'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Проверить</button>}{updateInfo.state==='available'&&<small className="update-install-note">После загрузки Android попросит подтвердить установку.</small>}</div><div className="storage-note"><ShieldCheck size={16}/><span><b>Ваш код под контролем</b><small>Перед публикацией вы проверяете каждое изменение.</small></span></div><button className="profile-row" onClick={()=>{setMobileMenu(false);setShowSettings(true);setShowApi(true)}}><div className="avatar">С</div><span><b>Настройки AI-модели</b><small>API-адрес · модель · ключ</small></span><MoreHorizontal size={18}/></button></div>
+    <div className="side-bottom"><div className={`update-card ${updateInfo.state}`}><div className="update-card-copy"><RefreshCw size={15}/><span><b>Обновления приложения</b><small>{updateInfo.message}</small></span></div>{updateInfo.state==='available'?<button onClick={()=>openUpdateApk()}><Download size={13}/> Скачать {updateInfo.version}</button>:updateInfo.state==='error'?<div className="update-actions"><button onClick={()=>openUpdateApk()}><Download size={13}/> Скачать APK</button><button onClick={()=>checkForUpdates(true)} title="Повторить проверку"><RefreshCw size={13}/></button></div>:<button onClick={()=>checkForUpdates(true)} disabled={updateInfo.state==='checking'}>{updateInfo.state==='checking'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Проверить</button>}{['available','error'].includes(updateInfo.state)&&<small className="update-install-note">Скачивание напрямую с GitHub Releases; после загрузки Android попросит подтвердить установку.</small>}</div><div className="storage-note"><ShieldCheck size={16}/><span><b>Ваш код под контролем</b><small>Перед публикацией вы проверяете каждое изменение.</small></span></div><button className="profile-row" onClick={()=>{setMobileMenu(false);setShowSettings(true);setShowApi(true)}}><div className="avatar">С</div><span><b>Настройки AI-модели</b><small>API-адрес · модель · ключ</small></span><MoreHorizontal size={18}/></button></div>
   </aside>;
   return <div className="app-frame">
     <Sidebar/>{mobileMenu && <button className="scrim" onClick={()=>setMobileMenu(false)} aria-label="Закрыть меню"/>}
@@ -339,7 +373,7 @@ function App() {
           </div>
           <div className="composer-wrap"><div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder="Опишите, что хотите изменить…" rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast('Вводите запрос обычным языком — AI подготовит код')}><Plus size={16}/></button><span className="safe-label"><LockKeyhole size={12}/> Безопасный режим</span></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">AI может ошибаться. Проверяйте предлагаемый код перед публикацией.</div></div>
         </section>
-        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools"><button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={()=>loadRepo()} title="Обновить из GitHub"><LoaderCircle size={15}/></button><button className="icon-btn" onClick={()=>previewUrl&&window.open(previewUrl,'_blank','noopener,noreferrer')} disabled={!previewUrl} title="Открыть опубликованную версию"><ExternalLink size={14}/></button></div></div>
+        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools">{previewIndexOptions.length>1&&!previewUrl&&<select className="preview-index-select" aria-label="Выбрать HTML-страницу" value={previewPath} onChange={e=>selectRepoPreview(e.target.value)}>{previewIndexOptions.map(path=><option key={path} value={path}>{path}</option>)}</select>}<button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={()=>loadRepo()} title="Обновить из GitHub"><LoaderCircle size={15}/></button><button className="icon-btn" onClick={()=>previewUrl&&window.open(previewUrl,'_blank','noopener,noreferrer')} disabled={!previewUrl} title="Открыть опубликованную версию"><ExternalLink size={14}/></button></div></div>
           <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/>{previewUrl?previewUrl.replace(/^https?:\/\//,''):previewMode==='sample'?'Локальный index.html':connectedRepo?`${gh.owner}/${gh.repo}/${previewPath}`:'Репозиторий не загружен'}</div><MoreHorizontal size={15}/></div><div className={`browser-content ${previewHtml||previewUrl?'has-preview':'empty-preview'}`}>{previewUrl?<iframe className="live-preview-frame" src={previewUrl} title="Опубликованный предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:previewHtml?<iframe className="live-preview-frame" srcDoc={previewHtml} title="HTML предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:<div className="preview-empty"><div className="preview-empty-icon"><Code2 size={20}/></div><h3>{previewMode==='build-required'?'Нужна сборка проекта':previewMode==='loading'?'Загружаю репозиторий…':previewMode==='error'?'Не удалось загрузить проект':'Предпросмотр пока недоступен'}</h3><p>{previewMessage}</p>{connectedRepo&&previewMode!=='loading'&&<button onClick={loadRepo}><Cloud size={14}/> Проверить репозиторий</button>}</div>}</div></div>
           <div className="preview-foot"><span><span className={['build-required','missing','error'].includes(previewMode)?'amber-dot':'green-dot'}/>{previewMode==='deployed'?'Опубликовано · GitHub Pages':previewMode==='static'?`${previewPath} из репозитория`:previewMode==='sample'?'Пример проекта':previewMode==='build-required'?'Требуется сборка':previewMode==='missing'?'Нет index.html':previewMode==='loading'?'Загрузка…':previewMode==='error'?'Ошибка загрузки':'Предпросмотр'}</span><button onClick={()=>connectedRepo&&setMobilePanel('files')}><GitBranch size={13}/> {gh.branch || 'main'}</button></div>
           <div className="activity-card"><div className="activity-title"><span><Activity size={14}/> Активность</span><button onClick={()=>setToast('Последние изменения проекта появятся здесь')}><MoreHorizontal size={17}/></button></div><div className="activity-empty"><div className="activity-symbol"><GitPullRequest size={16}/></div><p>Здесь появятся ваши изменения</p><small>Каждый одобренный коммит будет в истории</small></div></div>
