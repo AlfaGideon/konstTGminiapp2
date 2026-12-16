@@ -104,3 +104,13 @@
   .main-grid.panel-preview .preview-heading h3{font-size:12px}
   .main-grid.panel-preview .preview-heading span{font-size:9px}
 }
+@media(max-width:650px){
+  .menu-trigger{display:grid;flex:0 0 29px}
+  .chat-head h2{font-size:13px}
+  .chat-head p{font-size:10px}
+  .welcome>p{font-size:11px;line-height:1.75}
+  .suggestions button{height:44px;font-size:10px}
+  .composer textarea{font-size:12px;min-height:50px}
+  .safe-label{font-size:9px}
+  .composer-caption{font-size:8px;line-height:1.4}
+}

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Browser } from '@capacitor/browser';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Cloud, Code2, Command, ExternalLink, Eye, EyeOff, FileCode2, FilePlus2, GitBranch, Github, GitPullRequest, History, KeyRound, LoaderCircle, LockKeyhole, Menu, MessageSquare, MoreHorizontal, Plus, Rocket, Send, Settings2, ShieldCheck, Sparkles, TerminalSquare, Trash2, X, Zap } from 'lucide-react';
 import './style.css';
 
@@ -14,6 +15,19 @@ const initialFiles = [
 ];
 const starterMessages = [];
 const iconFor = (name) => name === 'App.jsx' ? <Code2 size={15}/> : name.endsWith('.css') ? <span className="css-icon">#</span> : <FileCode2 size={15}/>;
+async function postOAuthForm(url, params) {
+  const headers = { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' };
+  if (Capacitor.isNativePlatform()) {
+    const response = await CapacitorHttp.post({ url, headers, data: params.toString(), connectTimeout: 15000, readTimeout: 15000 });
+    const data = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+    if (response.status < 200 || response.status >= 300) throw new Error(data.error_description || `GitHub OAuth ${response.status}`);
+    return data;
+  }
+  const response = await fetch(url, { method: 'POST', headers, body: params });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error_description || `GitHub OAuth ${response.status}`);
+  return data;
+}
 
 function App() {
   const [config, setConfig] = useState(() => ({ ...defaults, ...JSON.parse(localStorage.getItem('sborka-config') || '{}') }));
@@ -54,8 +68,7 @@ function App() {
       if (Date.now() > deviceSession.expiresAt) { setDeviceSession(null); setToast('Код авторизации истёк. Запустите подключение ещё раз.'); return; }
       try {
         const body = new URLSearchParams({ client_id: githubClientId, device_code: deviceSession.deviceCode, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' });
-        const response = await fetch('https://github.com/login/oauth/access_token', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body });
-        const data = await response.json();
+        const data = await postOAuthForm('https://github.com/login/oauth/access_token', body);
         if (data.access_token) {
           localStorage.setItem('sborka-gh-token', data.access_token); setGithubToken(data.access_token); setDeviceSession(null); setToast('GitHub подключён');
           Browser.close().catch(()=>{}); return;
@@ -79,9 +92,8 @@ function App() {
     setAuthBusy(true);
     try {
       const body = new URLSearchParams({ client_id: githubClientId, scope: 'repo' });
-      const response = await fetch('https://github.com/login/device/code', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body });
-      const data = await response.json();
-      if (!response.ok || !data.device_code) throw new Error(data.error_description || `GitHub OAuth ${response.status}`);
+      const data = await postOAuthForm('https://github.com/login/device/code', body);
+      if (!data.device_code) throw new Error(data.error_description || 'GitHub не вернул код авторизации');
       const session = { deviceCode: data.device_code, userCode: data.user_code, verificationUri: data.verification_uri, interval: data.interval || 5, expiresAt: Date.now() + data.expires_in * 1000 };
       setDeviceSession(session); setToast('Откройте GitHub и подтвердите вход указанным кодом');
       await Browser.open({ url: session.verificationUri });
