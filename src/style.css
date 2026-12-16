@@ -159,3 +159,6 @@
 .model-list-status{margin:6px 2px 0;color:#92919e;font-size:8px;line-height:1.45;}
 .model-list-status.loaded{color:#9bc9a8;}.model-list-status.error{color:#e7a0a5;}.model-list-status.unsupported{color:#d8bc83;}.model-list-status.loading{color:#d2bdff;}
 @media(max-width:420px){.model-input-row{flex-wrap:wrap}.model-input-row>button{width:100%;height:32px}}
+.model-search{margin:0 0 7px;height:33px!important;padding:0 9px!important;font-size:9px!important;}
+.model-input-row .model-select{min-width:0;flex:1;height:36px;}
+.model-input-row .model-select option{max-width:80vw;white-space:normal;}
