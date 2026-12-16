@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Browser } from '@capacitor/browser';
 import { FileOpener } from '@capacitor-community/file-opener';
@@ -8,6 +8,7 @@ import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckC
 import './style.css';
 import { githubRequest, fetchGithubRepos } from './github-client.js';
 import { extractModelIds } from './models.js';
+import { isNearBottom, scrollToBottom } from './chat-scroll.js';
 
 const defaults = { provider: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' };
 const appVersion = import.meta.env.VITE_APP_VERSION || '0.1.0';
@@ -143,6 +144,10 @@ function App() {
   const [toast, setToast] = useState('');
   const [mobileMenu, setMobileMenu] = useState(false);
   const [mobilePanel, setMobilePanel] = useState('chat');
+  const messagesRef = useRef(null);
+  const stickToBottom = useRef(true);
+  const scrollChatId = useRef(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const connectedRepo = gh.owner && gh.repo;
   const activeChat=chatState.sessions.find(session=>session.id===chatState.activeId)||chatState.sessions[0];
   const activeProjectRepo=activeChat?.project?.owner&&activeChat?.project?.repo;
@@ -151,6 +156,28 @@ function App() {
   const chatMessages=activeChat?.messages||[];
   const pending=activeChat?.pending||null;
   const chatMode=activeChat?.mode||'chat';
+
+  useLayoutEffect(() => {
+    const node = messagesRef.current;
+    if (scrollChatId.current !== chatState.activeId) {
+      scrollChatId.current = chatState.activeId;
+      stickToBottom.current = true;
+    }
+    if (!node || mobilePanel !== 'chat') return;
+    if (stickToBottom.current) scrollToBottom(node);
+    setShowScrollBottom(!isNearBottom(node));
+  }, [chatState.activeId, chatMessages, busy, mobilePanel]);
+  function handleMessagesScroll(event) {
+    const nearBottom = isNearBottom(event.currentTarget);
+    stickToBottom.current = nearBottom;
+    setShowScrollBottom(!nearBottom);
+  }
+  function goToLatest() {
+    if (!messagesRef.current) return;
+    stickToBottom.current = true;
+    scrollToBottom(messagesRef.current);
+    setShowScrollBottom(false);
+  }
 
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3600); return () => clearTimeout(t); } }, [toast]);
   useEffect(() => { checkForUpdates(false); }, []);
@@ -399,6 +426,7 @@ function App() {
     if (activeProjectRepo && loadedProjectKey !== projectKeyFor(activeChat.project)) { setToast('Сначала откройте проект из GitHub, чтобы загрузить его файлы.'); return; }
     if (!apiKey) { setShowSettings(true); setShowGithub(false); setShowApi(true); setToast('Сначала добавьте API-ключ модели'); return; }
     if (!validApiUrl() || !config.model.trim()) { setShowSettings(true); setShowGithub(false); setToast('Укажите HTTPS-адрес API и ID модели'); return; }
+    stickToBottom.current = true;
     setMessage(''); setBusy(true); setApiStatus({state:'checking',message:'Запрос отправлен выбранной модели…'});
     const next = [...chatMessages, { role: 'user', text: prompt, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) }];
     setMessages(next);
@@ -546,13 +574,13 @@ function App() {
           <div className="mobile-code-view"><div className="mobile-code-toolbar"><div><span>ФАЙЛ ПРОЕКТА</span><select aria-label="Выбрать файл" value={selectedFile} onChange={e=>setSelectedFile(e.target.value)}>{files.map(f=><option key={f.path} value={f.path}>{f.path}</option>)}</select></div><button onClick={()=>{setMessage(`Измени файл ${selectedFile}: `);setMobilePanel('chat')}}><Sparkles size={14}/> Изменить через AI</button></div><pre>{currentFile?.content || 'Выберите файл проекта'}</pre></div>
         </section>
         <section className="conversation-panel"><div className="chat-head"><div><span className="ai-badge"><Sparkles size={14}/></span><div><h2>AI-конструктор</h2><p>{activeChat?.title||'Новый чат'}</p></div></div><div className="chat-head-actions"><span className="model-tag" title={apiStatus.message}><span className={`model-dot ${apiStatus.state}`}/>{config.model}</span><button className="icon-btn" onClick={()=>setShowSettings(true)} title="Настройки модели"><MoreHorizontal size={18}/></button></div></div>
-          <div className="messages" id="messages">
+          <div className="messages" id="messages" ref={messagesRef} onScroll={handleMessagesScroll} tabIndex={0} aria-label="Сообщения чата">
             {chatMessages.length===0 && <div className="welcome"><div className="welcome-orbit"><span/><Sparkles size={19}/></div><span className="eyebrow">{chatMode==='agent'?'ПРОФЕССИОНАЛЬНЫЙ РЕЖИМ АГЕНТА':chatMode==='plan'?'РЕЖИМ ПЛАНИРОВАНИЯ':'СВОБОДНОЕ ОБЩЕНИЕ'}</span><h1>{chatMode==='agent'?<>Что нужно<br/><em>реализовать?</em></>:chatMode==='plan'?<>С чего<br/><em>начнём?</em></>:<>О чём<br/><em>поговорим?</em></>}</h1><p>{chatMode==='agent'?'Опишите задачу. Агент изучит файлы проекта и подготовит цельное решение для вашей проверки.':chatMode==='plan'?'Опишите цель — составлю пошаговый план с рисками и проверками, не меняя код.':'Задавайте вопросы, разбирайтесь в идеях и обсуждайте проект без изменения файлов.'}</p><div className="suggestions"><button onClick={()=>sendMessage(chatMode==='agent'?'Изучи проект, найди самое важное улучшение и подготовь его как набор изменений.':chatMode==='plan'?'Составь план улучшения проекта: цель, этапы, риски и проверки.':'Объясни, как устроен текущий проект и с чего начать работу.')}><Sparkles size={14}/>{chatMode==='agent'?'Проанализировать и улучшить проект':chatMode==='plan'?'Составить план работы':'Объяснить структуру проекта'}<ArrowRight size={13}/></button><button onClick={()=>sendMessage(chatMode==='agent'?'Проверь адаптивность проекта и подготовь необходимые исправления.':chatMode==='plan'?'Составь план улучшения мобильной версии с этапами и критериями готовности.':'Как лучше адаптировать проект для мобильных устройств?')}><Zap size={14}/>{chatMode==='agent'?'Улучшить мобильную версию':chatMode==='plan'?'План мобильной версии':'Обсудить мобильную версию'}<ArrowRight size={13}/></button></div><div className="trust-note"><LockKeyhole size={13}/>{chatMode==='agent'?'Все изменения сначала появятся на проверку':'Файлы проекта не изменяются в этом режиме'}</div></div>}
             {chatMessages.map((m,i)=><div className={`message ${m.role} ${m.error?'error':''}`} key={i}><div className="message-icon">{m.role==='assistant'?<Sparkles size={14}/>:<span>С</span>}</div><div className="message-content"><div className="message-meta"><b>{m.role==='assistant'?'Сборка AI':'Вы'}</b><span>{m.time}</span></div><p>{m.text}</p>{m.files?.length>0&&<div className="changed-card"><div className="changed-title"><span><FileCode2 size={14}/> Изменения готовы</span><small>{m.files.length} файла</small></div>{m.files.map(f=><button key={f} className="changed-file" onClick={()=>{setSelectedFile(f);setMobilePanel('files')}}>{iconFor(f.split('/').at(-1))}<span>{f}</span><span className="diff-count">+{pending?.files?.find(x=>x.path===f)?.content?.split('\n').length || 12}</span></button>)}<div className="review-hint"><ShieldCheck size={13}/> Проверьте код перед публикацией</div></div>}{m.error&&<button className="retry-button" onClick={()=>sendMessage('Повтори последнее действие')}>Повторить</button>}</div></div>)}
             {busy&&<div className="message assistant"><div className="message-icon"><Sparkles size={14}/></div><div className="thinking"><span className="thinking-dots"><i/><i/><i/></span><span>Анализирую проект и готовлю решение…</span></div></div>}
             <div className="bottom-anchor"/>
           </div>
-          <div className="composer-wrap"><div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder={chatMode==='agent'?'Опишите задачу для агента-программиста…':chatMode==='plan'?'Какой результат нужно спланировать?':'Напишите сообщение…'} rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast(chatMode==='agent'?'Опишите задачу профессиональному AI-агенту':chatMode==='plan'?'Опишите цель — я составлю план без правок':'Задайте любой вопрос')} title="Подсказка"><Plus size={16}/></button><select className="composer-mode-select" value={chatMode} onChange={e=>setChatMode(e.target.value)} aria-label="Режим ответа"><option value="chat">Общение</option><option value="plan">План</option><option value="agent">Агент</option></select><select className="composer-model-select" value={config.model||'__settings'} onChange={e=>chooseChatModel(e.target.value)} aria-label="Модель AI">{config.model&&!modelCatalog.includes(config.model)&&<option value={config.model}>{config.model}</option>}{modelCatalog.map(id=><option key={id} value={id}>{id}</option>)}<option value="__settings">Настроить модель…</option></select><button className="profile-shortcut" title="Подключения AI" onClick={()=>{setShowSettings(true);setShowGithub(false);setShowApi(true)}}><Settings2 size={15}/></button><span className="safe-label"><LockKeyhole size={12}/>{chatMode==='agent'?'Правки ждут проверки':chatMode==='plan'?'Без изменений кода':'Обычный диалог'}</span></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">{chatMode==='agent'?'Агент подготовит изменения; перед отправкой в GitHub вы проверите каждый файл.':chatMode==='plan'?'План не меняет файлы проекта.':'Обычный диалог не вносит изменений в файлы.'}</div></div>
+          <div className="composer-wrap">{showScrollBottom&&<button className="scroll-to-latest" onClick={goToLatest} aria-label="Перейти к последним сообщениям"><ArrowDown size={16}/><span>Вниз</span></button>}<div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder={chatMode==='agent'?'Опишите задачу для агента-программиста…':chatMode==='plan'?'Какой результат нужно спланировать?':'Напишите сообщение…'} rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast(chatMode==='agent'?'Опишите задачу профессиональному AI-агенту':chatMode==='plan'?'Опишите цель — я составлю план без правок':'Задайте любой вопрос')} title="Подсказка"><Plus size={16}/></button><select className="composer-mode-select" value={chatMode} onChange={e=>setChatMode(e.target.value)} aria-label="Режим ответа"><option value="chat">Общение</option><option value="plan">План</option><option value="agent">Агент</option></select><select className="composer-model-select" value={config.model||'__settings'} onChange={e=>chooseChatModel(e.target.value)} aria-label="Модель AI">{config.model&&!modelCatalog.includes(config.model)&&<option value={config.model}>{config.model}</option>}{modelCatalog.map(id=><option key={id} value={id}>{id}</option>)}<option value="__settings">Настроить модель…</option></select><button className="profile-shortcut" title="Подключения AI" onClick={()=>{setShowSettings(true);setShowGithub(false);setShowApi(true)}}><Settings2 size={15}/></button><span className="safe-label"><LockKeyhole size={12}/>{chatMode==='agent'?'Правки ждут проверки':chatMode==='plan'?'Без изменений кода':'Обычный диалог'}</span></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">{chatMode==='agent'?'Агент подготовит изменения; перед отправкой в GitHub вы проверите каждый файл.':chatMode==='plan'?'План не меняет файлы проекта.':'Обычный диалог не вносит изменений в файлы.'}</div></div>
         </section>
         <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools">{previewIndexOptions.length>1&&!previewUrl&&previewMode!=='pages-pending'&&<select className="preview-index-select" aria-label="Выбрать HTML-страницу" value={previewPath} onChange={e=>selectRepoPreview(e.target.value)}>{previewIndexOptions.map(path=><option key={path} value={path}>{path}</option>)}</select>}<button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={openActiveProject} title="Обновить проект"><LoaderCircle size={15}/></button><button className="icon-btn" onClick={()=>previewUrl&&window.open(previewUrl,'_blank','noopener,noreferrer')} disabled={!previewUrl} title="Открыть опубликованную версию"><ExternalLink size={14}/></button></div></div>
           <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/>{previewUrl?previewUrl.replace(/^https?:\/\//,''):previewMode==='sample'?'Локальный index.html':activeProjectRepo?`${activeChat.project.owner}/${activeChat.project.repo}/${previewPath}`:'Локальный проект Orbit'}</div><MoreHorizontal size={15}/></div><div className={`browser-content ${previewHtml||previewUrl?'has-preview':'empty-preview'}`}>{previewUrl?<iframe className="live-preview-frame" src={previewUrl} title="Опубликованный предпросмотр проекта" sandbox="allow-scripts allow-same-origin" referrerPolicy="no-referrer"/>:previewHtml?<iframe className="live-preview-frame" srcDoc={previewHtml} title="HTML предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:<div className="preview-empty"><div className="preview-empty-icon"><Code2 size={20}/></div><h3>{previewMode==='pages-pending'?'Ожидается публикация GitHub Pages':previewMode==='build-required'?'Нужна сборка проекта':previewMode==='loading'?'Загружаю репозиторий…':previewMode==='error'?'Не удалось загрузить проект':'Предпросмотр пока недоступен'}</h3><p>{previewMessage}</p>{previewMode!=='loading'&&<button onClick={openActiveProject}><Cloud size={14}/> {activeProjectRepo?'Проверить проект':'Подключить проект'}</button>}</div>}</div></div>

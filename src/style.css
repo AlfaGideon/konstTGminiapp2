@@ -183,3 +183,11 @@ body,.workspace,.conversation-panel{background:#191a18}
 @media(max-width:650px){.composer-mode-select{width:75px;max-width:75px;padding:0 3px}.composer-model-select{width:112px;max-width:112px;padding:0 3px}.composer-left{gap:5px}.composer-tools{padding-left:5px;padding-right:5px}.safe-label{display:none}}
 .profile-shortcut{width:27px;height:27px;flex:0 0 27px;display:grid;place-items:center;border:1px solid #51443e;border-radius:7px;background:#302923;color:#e7a389}.composer-left{min-width:0}.composer-model-select{max-width:min(145px,25vw)}
 @media(max-width:380px){.composer-mode-select{width:64px;max-width:64px}.composer-model-select{width:85px;max-width:85px}.profile-shortcut{width:25px;flex-basis:25px}}
+
+/* Keep the grid track within the viewport: only the message list should grow/scroll. */
+.workspace{min-height:0}
+.main-grid{grid-template-rows:minmax(0,1fr)}
+.conversation-panel,.file-panel,.preview-panel{min-height:0}
+.messages{flex:1 1 0;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y}
+.composer-wrap{position:relative;flex:0 0 auto}
+.scroll-to-latest{position:absolute;right:8px;top:-40px;z-index:5;display:flex;align-items:center;gap:5px;height:32px;padding:0 11px;border:1px solid #625047;border-radius:18px;background:#302b27;color:#f2d2c6;box-shadow:0 3px 12px #0007;font-size:11px}
