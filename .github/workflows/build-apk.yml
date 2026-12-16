@@ -52,8 +52,6 @@ jobs:
         run: npm ci
 
       - name: Generate Android project and branded launcher icons
-        env:
-          VITE_GITHUB_CLIENT_ID: ${{ vars.GITHUB_OAUTH_CLIENT_ID }}
         run: |
           npx cap add android
           python3 -m pip install Pillow
