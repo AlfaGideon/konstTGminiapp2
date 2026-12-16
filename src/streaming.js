@@ -40,10 +40,11 @@ export function previewAnswer(raw) {
 }
 
 export function createStreamCollector(onUpdate) {
-  let content='', reasoning='', finished=false, done=false, model='', sawEvent=false;
+  let content='', reasoning='', finished=false, done=false, model='', sawEvent=false, usage=null;
   function apply(payload) {
     if (payload?.error) throw new Error(payload.error.message || 'Провайдер сообщил об ошибке потока');
     model=payload?.model || model;
+    if(payload?.usage && typeof payload.usage==='object')usage=payload.usage;
     const choice=payload?.choices?.[0];
     if (!choice) return;
     const delta=choice.delta || choice.message || {};
@@ -65,8 +66,8 @@ export function createStreamCollector(onUpdate) {
   });
   return {
     push(chunk){parser.push(chunk);},
-    finish(){parser.finish();if(!sawEvent || (!done&&!finished))throw new Error('Поток ответа оборвался до завершения. Изменения не применены.');return {content,reasoning,model,streamed:true};},
-    completeJson(payload){sawEvent=true;apply(payload);finished=true;return {content,reasoning,model,streamed:false};},
+    finish(){parser.finish();if(!sawEvent || (!done&&!finished))throw new Error('Поток ответа оборвался до завершения. Изменения не применены.');return {content,reasoning,model,usage,streamed:true};},
+    completeJson(payload){sawEvent=true;apply(payload);finished=true;return {content,reasoning,model,usage,streamed:false};},
   };
 }
 

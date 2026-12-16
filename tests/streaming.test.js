@@ -40,3 +40,7 @@ test('local test server sends actual streaming bytes before response ends',async
     const result=await Promise.race([request,timeout]);assert.equal(updates.at(-1).text,'Первый ответ');assert.ok(result.content.includes('files'));
   }finally{server.close();}
 });
+test('retains provider usage in normal JSON and in an SSE frame without choices',()=>{
+ const c=createStreamCollector(()=>{});c.push('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n');c.push('data: {"choices":[],"usage":{"prompt_tokens":25,"completion_tokens":7}}\n\ndata: [DONE]\n\n');assert.deepEqual(c.finish().usage,{prompt_tokens:25,completion_tokens:7});
+ const json=createStreamCollector(()=>{}).completeJson({choices:[{message:{content:'ok'}}],usage:{prompt_tokens:3,completion_tokens:4}});assert.equal(json.usage.completion_tokens,4);
+});

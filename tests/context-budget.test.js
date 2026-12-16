@@ -20,3 +20,4 @@ test('bounds chat history and ignores previous error content',()=>{
  assert.ok(history.slice(0,-1).reduce((sum,m)=>sum+m.content.length,0)<=HISTORY_LIMIT);
  assert.equal(history.at(-1).content,'new request');assert.ok(history.every(m=>!m.content.includes('z'.repeat(2000))));
 });
+test('rejects generated Android files, binaries and common secret names',()=>{for(const p of ['android/app/a.java','src/a.png','secret.json','credentials.json','src/../ok.js','src//ok.js','src\\a.js'])assert.equal(isContextFile(p),false,p);assert.equal(isContextFile('src/app.js'),true);});

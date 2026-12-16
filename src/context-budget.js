@@ -3,8 +3,9 @@ export const CONTEXT_LIMIT = 18000;
 export const FILE_LIMIT = 6000;
 export const HISTORY_LIMIT = 6000;
 export const PROMPT_LIMIT = 12000;
-const skip = /(^|\/)(?:node_modules|vendor|dist|build|coverage|\.git|\.next|\.output)(\/|$)|(^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|composer\.lock|poetry\.lock|pipfile\.lock|cargo\.lock|gemfile\.lock|gradle\.lockfile|\.env(?:\..*)?|[^/]*\.(?:pem|key|p12|pfx|jks|keystore))$/i;
-export function isContextFile(path) { return typeof path === 'string' && path.length <= 300 && !skip.test(path) && !path.startsWith('/') && !path.split('/').includes('..'); }
+const skip = /(^|\/)(?:node_modules|vendor|dist|build|android|coverage|\.git|\.next|\.output)(\/|$)|(^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|composer\.lock|poetry\.lock|pipfile\.lock|cargo\.lock|gemfile\.lock|gradle\.lockfile|\.env(?:\..*)?|[^/]*\.(?:pem|key|p12|pfx|jks|keystore))$/i;
+const binaryOrSecret = /(?:\.(?:png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|7z|rar|apk|aab|jar|class|so|dll|exe|woff2?|ttf|eot|mp3|mp4|mov|webm|sqlite|db|bin)$|(?:^|\/)(?:credentials(?:\.[^/]*)?|secrets?(?:\.[^/]*)?|id_rsa|id_ed25519)$)/i;
+export function isContextFile(path) { return typeof path === 'string' && path.length > 0 && path.length <= 300 && !skip.test(path) && !binaryOrSecret.test(path) && !/[\\\x00-\x1f]/.test(path) && !path.startsWith('/') && !path.split('/').some(part=>!part||part==='.'||part==='..'); }
 export function prepareProjectContext(files, prompt) {
   const safe = files.filter(f => isContextFile(f.path) && typeof f.content === 'string');
   const query = prompt.toLowerCase();
@@ -26,7 +27,7 @@ export function prepareProjectContext(files, prompt) {
     if(selected.length===6)break;
   }
   let names='';
-  for (const file of safe) {const line=`${file.path}\n`;if(names.length+line.length>1800)break;names+=line;}
+  for (const file of safe) {const line=`${file.path} (${file.content.length} символов)\n`;if(names.length+line.length>1800)break;names+=line;}
   return {text:selected.map(file=>`ФАЙЛ: ${file.path}\n${file.content}\n`).join('\n'),names,paths:selected.map(file=>file.path),chars:used,excluded:files.length-selected.length,skippedLarge};
 }
 export function prepareHistory(messages, prompt) {

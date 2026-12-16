@@ -1,0 +1,5 @@
+import test from 'node:test';import assert from 'node:assert/strict';
+import {validateToolRequests,executeFileTools} from '../src/file-tools.js';
+const files=[{path:'src/a.js',content:'first\nneedle here\nlast'},{path:'.env',content:'needle secret'},{path:'package-lock.json',content:'needle secret'},{path:'src/big.js',content:'x'.repeat(6001)}];
+test('reads only allowed loaded files and does not expose secrets',()=>{const r=executeFileTools([{type:'read_file',path:'src/a.js'},{type:'search',query:'needle'}],files);assert.deepEqual(r.fullPaths,['src/a.js']);assert.match(r.text,/src\/a.js:2/);assert.doesNotMatch(r.text,/secret|package-lock/);});
+test('rejects invalid paths, operations, oversized and missing files',()=>{for(const value of [[{type:'read_file',path:'../x'}],[{type:'read_file',path:'.env'}],[{type:'exec',command:'id'}],[{type:'search',query:'x'}]])assert.throws(()=>validateToolRequests(value));const r=executeFileTools([{type:'read_file',path:'src/big.js'},{type:'read_file',path:'src/not-loaded.js'}],files);assert.match(r.text,/слишком велик/);assert.match(r.text,/недоступен/);assert.deepEqual(r.fullPaths,[]);});
