@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - arena/279a4253-konsttgminiapp2
+      - arena/19bf8cf7-konsttgminiapp2
 
 permissions:
   contents: write
