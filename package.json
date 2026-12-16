@@ -19,7 +19,9 @@
     "@capacitor/clipboard": "^7.0.4",
     "@capacitor/core": "^7.4.3",
     "@capacitor/filesystem": "^7.1.9",
+    "esbuild-wasm": "^0.25.12",
     "lucide-react": "^0.468.0",
+    "partial-json": "^0.1.7",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

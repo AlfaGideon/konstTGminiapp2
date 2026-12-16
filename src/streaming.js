@@ -57,7 +57,7 @@ export function createStreamCollector(onUpdate) {
       finished=true;
     }
     if (content.length>4000000 || reasoning.length>500000) throw new Error('Ответ слишком велик. Изменения не применены.');
-    onUpdate({text:previewAnswer(content), reasoning});
+    onUpdate({text:previewAnswer(content), reasoning, raw:content});
   }
   const parser=createSSEParser(data=>{
     if (data==='[DONE]') { done=true; return; }

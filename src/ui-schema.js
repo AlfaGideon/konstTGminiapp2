@@ -1,5 +1,5 @@
 export const UI_SLOTS=['topbar','sidebar','chat-header','composer-above','chat-messages-top','preview-header','files-panel-top','mobile-tabs-extra','settings-extra'];
-export const UI_TYPES=['stat-card','action-button','note','quick-links','timer','counter','image','divider'];
+export const UI_TYPES=['stat-card','action-button','note','quick-links','timer','counter','image','divider','notes','calculator','data-form'];
 const ACTIONS=['newChat','openSettings','loadRepo','openPreview','checkUpdates','customMessage'];
 const ICONS=['sparkles','clock','plus','code','link','check'];
 const own=(value,key)=>Object.prototype.hasOwnProperty.call(value,key);
@@ -20,6 +20,8 @@ function props(type,value) {
     case 'counter':allowed=['label','initial'];break;
     case 'image':allowed=['url','alt'];break;
     case 'divider':allowed=[];break;
+    case 'notes':case 'calculator':allowed=['label'];break;
+    case 'data-form':allowed=['label','fields','buttons'];break;
   }
   keys(p,allowed,'props');const out={};
   for(const k of ['title','value','label','text','hint','message','alt'])if(own(p,k))out[k]=str(p[k],k,k==='text'||k==='message'?500:120);
@@ -32,6 +34,19 @@ function props(type,value) {
     out.items=p.items.map(item=>{obj(item,'ссылка');keys(item,['label','url'],'ссылка');return{label:str(item.label,'label',80),url:safeUrl(item.url)}});
   }
   if(type==='image'){out.url=safeUrl(p.url,true);}
+  if(type==='data-form'){
+    if(!Array.isArray(p.fields)||p.fields.length<1||p.fields.length>8||!Array.isArray(p.buttons)||p.buttons.length>8)throw Error('data-form: до 8 полей и кнопок');
+    const fields=new Map();out.fields=p.fields.map(f=>{obj(f,'поле');keys(f,['id','label','kind','initial'],'поле');const key=id(f.id);if(['__proto__','prototype','constructor'].includes(key)||fields.has(key))throw Error('Недопустимый ID поля');const kind=enumValue(f.kind,['text','list'],'kind');fields.set(key,kind);if(own(f,'initial')&&(kind!=='text'||typeof f.initial!=='string'||f.initial.length>500))throw Error('Неверное начальное значение');return {id:key,label:str(f.label,'label',80),kind,...(own(f,'initial')?{initial:f.initial}:{})};});
+    out.buttons=p.buttons.map(b=>{obj(b,'кнопка');keys(b,['label','action'],'кнопка');obj(b.action,'action');const a=b.action;keys(a,['type','target','source','value'],'action');const type=enumValue(a.type,['setValue','appendToList','saveToStorage','evalExpression'],'action.type');
+      if(type==='saveToStorage'){if(own(a,'target')||own(a,'source')||own(a,'value'))throw Error('saveToStorage не принимает аргументы');return {label:str(b.label,'label',80),action:{type}};}
+      if(!fields.has(a.target)||fields.get(a.target)!==(type==='appendToList'?'list':'text'))throw Error('Несовместимое целевое поле');
+      if(type==='evalExpression'&&(!own(a,'source')||own(a,'value')))throw Error('Для вычисления требуется поле-источник');
+      if(own(a,'source')===own(a,'value'))throw Error('Укажите либо source, либо value');
+      if(own(a,'source')&&fields.get(a.source)!=='text')throw Error('Источник должен быть текстовым полем');
+      if(own(a,'value')&&(typeof a.value!=='string'||a.value.length>500))throw Error('Неверное значение');
+      return {label:str(b.label,'label',80),action:{type,target:a.target,...(own(a,'source')?{source:a.source}:{value:a.value})}};
+    });
+  }
   if(type==='timer'&&own(p,'seconds')){if(!Number.isInteger(p.seconds)||p.seconds<1||p.seconds>86400)throw Error('timer: неверное время');out.seconds=p.seconds;}
   if(type==='counter'&&own(p,'initial')){if(!Number.isInteger(p.initial)||Math.abs(p.initial)>100000)throw Error('counter: неверное значение');out.initial=p.initial;}
   return out;
