@@ -61,12 +61,21 @@ jobs:
           npx cap add android
           python3 - <<'PY'
           import os
+          import re
           from pathlib import Path
           gradle = Path('android/app/build.gradle')
           text = gradle.read_text()
           text = text.replace('versionCode 1', f"versionCode {os.environ['GITHUB_RUN_NUMBER']}", 1)
           text = text.replace('versionName "1.0"', f'versionName "{os.environ["APP_VERSION"]}"', 1)
           gradle.write_text(text)
+          manifest = Path('android/app/src/main/AndroidManifest.xml')
+          manifest_text = manifest.read_text()
+          permission = 'android.permission.REQUEST_INSTALL_PACKAGES'
+          if permission not in manifest_text:
+              manifest_text, count = re.subn(r'(<manifest\b[^>]*>)', r'\1\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />', manifest_text, count=1)
+              if count != 1:
+                  raise SystemExit('Could not add Android APK install permission to the manifest')
+              manifest.write_text(manifest_text)
           PY
           python3 -m pip install Pillow
           npm run android:icons

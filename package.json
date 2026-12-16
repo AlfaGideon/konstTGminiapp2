@@ -13,9 +13,11 @@
     "android:open": "cap open android"
   },
   "dependencies": {
+    "@capacitor-community/file-opener": "^7.0.1",
     "@capacitor/android": "^7.4.3",
     "@capacitor/browser": "^7.0.5",
     "@capacitor/core": "^7.4.3",
+    "@capacitor/filesystem": "^7.1.9",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
