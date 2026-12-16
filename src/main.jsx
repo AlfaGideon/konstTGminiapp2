@@ -1,14 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Browser } from '@capacitor/browser';
+import { FileOpener } from '@capacitor-community/file-opener';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Cloud, Code2, Command, Download, ExternalLink, Eye, EyeOff, FileCode2, FilePlus2, GitBranch, Github, GitPullRequest, History, KeyRound, LoaderCircle, LockKeyhole, Menu, MessageSquare, MoreHorizontal, Plus, RefreshCw, Rocket, Send, Settings2, ShieldCheck, Sparkles, TerminalSquare, Trash2, X, Zap } from 'lucide-react';
 import './style.css';
 import { githubRequest, fetchGithubRepos } from './github-client.js';
+import { extractModelIds } from './models.js';
 
 const defaults = { provider: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' };
 const appVersion = import.meta.env.VITE_APP_VERSION || '0.1.0';
+const latestReleaseManifestUrl='https://github.com/AlfaGideon/konstTGminiapp2/releases/download/latest/latest.json';
+const latestReleaseApkUrl='https://github.com/AlfaGideon/konstTGminiapp2/releases/download/latest/app-latest.apk';
 function compareVersions(left,right){const a=String(left).replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0),b=String(right).replace(/^v/i,'').split('.').map(n=>parseInt(n,10)||0);for(let i=0;i<Math.max(a.length,b.length);i++){if((a[i]||0)!==(b[i]||0))return(a[i]||0)>(b[i]||0)?1:-1;}return 0;}
+async function mapLimit(items,limit,worker){const results=new Array(items.length);let next=0;await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(true){const index=next++;if(index>=items.length)return;try{results[index]=await worker(items[index],index);}catch{results[index]=null;}}}));return results;}
 function providerHttpError(status, detail='') {
   const e=new Error();e.status=status;
   if(status===401){e.title='API-ключ отклонён';e.message='Провайдер вернул 401 — ключ неверный, отозван или не от этого сервиса. Вставьте действующий ключ целиком без префикса Bearer и пробелов.';}
@@ -29,6 +35,17 @@ const initialFiles = [
   { path: 'README.md', content: `# Orbit\n\nИдеи становятся продуктами.\n\n## Запуск\n\n\`\`\`sh\nnpm install\nnpm run dev\n\`\`\`` }
 ];
 const starterMessages = [];
+function makeChatSession({projectKey='local:orbit',projectName='Orbit',project={owner:'',repo:'',branch:'main'},title='Новый чат'}={}){return{id:`chat-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,title,projectKey,projectName,project,messages:[...starterMessages],mode:'chat',pending:null,updatedAt:Date.now()};}
+function loadChatState(){
+  try{
+    const stored=JSON.parse(localStorage.getItem('sborka-chat-state')||'null');
+    if(stored&&Array.isArray(stored.sessions)&&stored.sessions.length){
+      const sessions=stored.sessions.map(session=>({...session,messages:Array.isArray(session.messages)?session.messages:[],mode:['chat','plan','agent'].includes(session.mode)?session.mode:'chat'}));
+      return{sessions,activeId:sessions.some(session=>session.id===stored.activeId)?stored.activeId:sessions[0].id};
+    }
+  }catch{}
+  const initial=makeChatSession();return{sessions:[initial],activeId:initial.id};
+}
 const iconFor = (name) => name === 'App.jsx' ? <Code2 size={15}/> : name.endsWith('.css') ? <span className="css-icon">#</span> : <FileCode2 size={15}/>;
 async function postOAuthForm(url, params) {
   const headers = { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' };
@@ -43,15 +60,25 @@ async function postOAuthForm(url, params) {
   if (!response.ok) throw new Error(data.error_description || `GitHub OAuth ${response.status}`);
   return data;
 }
-function buildStaticPreview(indexHtml, files, owner='', repo='', branch='main') {
+function buildStaticPreview(indexHtml, files, owner='', repo='', branch='main', indexPath='index.html') {
   const documentNode = new DOMParser().parseFromString(indexHtml, 'text/html');
+  const indexDir=indexPath.includes('/')?indexPath.split('/').slice(0,-1).join('/') : '';
+  const normalize=(base,ref)=>{const parts=base?base.split('/'):[];for(const part of ref.split('/')){if(!part||part==='.')continue;if(part==='..'){if(!parts.length)return '';parts.pop();}else parts.push(part);}return parts.join('/');};
   const findFile = (ref) => {
-    const clean = decodeURIComponent((ref || '').split(/[?#]/)[0]).replace(/^\.\//, '').replace(/^\//, '');
-    if (!clean || /^(https?:|data:|blob:|#)/i.test(ref || '')) return null;
-    return files.find(f => f.path === clean) || files.find(f => f.path.endsWith(`/${clean}`)) || files.find(f => f.path.split('/').at(-1) === clean.split('/').at(-1));
+    const original=(ref||'').split(/[?#]/)[0];if(!original||/^(https?:|data:|blob:|#|\/\/)/i.test(original))return null;
+    let decoded;try{decoded=decodeURIComponent(original);}catch{return null;}
+    const relative=decoded.startsWith('/')?decoded.slice(1):decoded;
+    const candidates=original.startsWith('/')?[normalize('',relative),normalize(indexDir,relative)]:[normalize(indexDir,decoded),normalize('',decoded)];
+    return files.find(f=>candidates.includes(f.path))||files.find(f=>candidates.some(path=>path&&f.path.endsWith(`/${path}`)))||files.find(f=>f.path.split('/').at(-1)===decoded.split('/').at(-1));
   };
-  const moduleScripts = [...documentNode.querySelectorAll('script[type="module"]')];
-  if (moduleScripts.length) return { ok:false, reason:'Этот проект использует JavaScript-модули (например, React/Vite). Для настоящего предпросмотра ему нужна сборка проекта; исходники не запускаются прямо в APK.' };
+  const moduleScripts = [...documentNode.querySelectorAll('script[type="module"][src]')];
+  for (const script of moduleScripts) {
+    const source=script.getAttribute('src')||'';
+    const jsFile=findFile(source);
+    if(!jsFile) return { ok:false, reason:`Найден ${indexPath}, но подключённый модуль «${source}» не удалось загрузить из репозитория. Для React/Vite загрузите готовую сборку (dist/build) или опубликуйте GitHub Pages.` };
+    if(!/\.m?js$/i.test(jsFile.path)||/(^|\/)src\//i.test(jsFile.path)) return { ok:false, reason:`Найден ${indexPath}, но он подключает исходный модуль «${jsFile.path}», а не браузерную сборку. React/Vite/TSX-проект сначала нужно собрать (dist/build) или опубликовать на GitHub Pages.` };
+    script.textContent=jsFile.content; script.removeAttribute('src');
+  }
   documentNode.querySelectorAll('link[rel="stylesheet"]').forEach(link => {
     const cssFile = findFile(link.getAttribute('href'));
     if (cssFile) { const style = documentNode.createElement('style'); style.textContent = cssFile.content; link.replaceWith(style); }
@@ -65,7 +92,7 @@ function buildStaticPreview(indexHtml, files, owner='', repo='', branch='main') 
   });
   documentNode.querySelectorAll('link[rel="modulepreload"]').forEach(el => el.remove());
   if (!documentNode.querySelector('meta[name="viewport"]')) { const meta=documentNode.createElement('meta');meta.name='viewport';meta.content='width=device-width,initial-scale=1';documentNode.head.prepend(meta); }
-  if (owner && repo && !documentNode.querySelector('base')) { const base=documentNode.createElement('base');base.href=`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/`;documentNode.head.prepend(base); }
+  if (owner && repo && !documentNode.querySelector('base')) { const base=documentNode.createElement('base');const pathPrefix=indexDir?`${indexDir.split('/').map(encodeURIComponent).join('/')}/`:'';base.href=`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${pathPrefix}`;documentNode.head.prepend(base); }
   return { ok:true, html:'<!doctype html>\n'+documentNode.documentElement.outerHTML };
 }
 
@@ -83,8 +110,11 @@ function App() {
   const [patError, setPatError] = useState('');
   const [apiStatus, setApiStatus] = useState({ state: 'unverified', message: 'Подключение ещё не проверялось' });
   const [modelCatalog, setModelCatalog] = useState([]);
+  const modelRequestId = useRef(0);
+  const [modelSearch, setModelSearch] = useState('');
   const [modelListStatus, setModelListStatus] = useState({state:'idle',message:'Загрузите модели из API или введите их ID вручную'});
   const [updateInfo, setUpdateInfo] = useState({ state: 'checking', message: 'Проверяю обновления…' });
+  const [updateProgress, setUpdateProgress] = useState(0);
   const [githubToken, setGithubToken] = useState(() => localStorage.getItem('sborka-gh-token') || '');
   const [githubRepos, setGithubRepos] = useState([]);
   const [repoStatus, setRepoStatus] = useState({state:'idle',message:''});
@@ -100,25 +130,68 @@ function App() {
   const [showGithubKey, setShowGithubKey] = useState(false);
   const [selectedFile, setSelectedFile] = useState('src/App.jsx');
   const [files, setFiles] = useState(initialFiles);
+  const [loadedProjectKey, setLoadedProjectKey] = useState('local:orbit');
   const [previewHtml, setPreviewHtml] = useState(initialFiles.find(f=>f.path==='index.html')?.content || '');
   const [previewUrl, setPreviewUrl] = useState('');
+  const [previewPath, setPreviewPath] = useState('index.html');
+  const [previewIndexOptions, setPreviewIndexOptions] = useState([]);
   const [previewMode, setPreviewMode] = useState('sample');
   const [previewMessage, setPreviewMessage] = useState('Демонстрационная страница локального проекта');
   const [message, setMessage] = useState('');
-  const [messages, setMessages] = useState(starterMessages);
-  const [pending, setPending] = useState(null);
+  const [chatState,setChatState]=useState(loadChatState);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
   const [mobileMenu, setMobileMenu] = useState(false);
   const [mobilePanel, setMobilePanel] = useState('chat');
   const connectedRepo = gh.owner && gh.repo;
+  const activeChat=chatState.sessions.find(session=>session.id===chatState.activeId)||chatState.sessions[0];
+  const activeProjectRepo=activeChat?.project?.owner&&activeChat?.project?.repo;
   const currentFile = files.find(f => f.path === selectedFile) || files[0];
-  const editedFiles = pending?.files || [];
-  const chatMessages = messages;
+  const editedFiles = activeChat?.pending?.files || [];
+  const chatMessages=activeChat?.messages||[];
+  const pending=activeChat?.pending||null;
+  const chatMode=activeChat?.mode||'chat';
 
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3600); return () => clearTimeout(t); } }, [toast]);
   useEffect(() => { checkForUpdates(false); }, []);
+  useEffect(() => { if(apiKey.trim()&&config.baseUrl.trim())loadAvailableModels(); }, []);
   useEffect(() => { if (githubToken) loadGithubRepos(githubToken); else { repoRequestId.current++; setGithubRepos([]); setRepoStatus({state:'idle',message:''}); } return () => { repoRequestId.current++; }; }, [githubToken]);
+  useEffect(()=>{try{localStorage.setItem('sborka-chat-state',JSON.stringify(chatState));}catch{setToast('Не удалось сохранить историю чатов на устройстве');}},[chatState]);
+  function updateActiveChat(transform){
+    const activeId=chatState.activeId;
+    setChatState(prev=>({...prev,sessions:prev.sessions.map(session=>session.id===activeId?transform(session):session)}));
+  }
+  function setMessages(value){
+    updateActiveChat(session=>{
+      const updated=typeof value==='function'?value(session.messages):value;
+      const next=updated.slice(-100);
+      const firstUser=next.find(item=>item.role==='user');
+      const title=session.title==='Новый чат'&&firstUser?firstUser.text.trim().slice(0,42)||'Новый чат':session.title;
+      return{...session,messages:next,title,updatedAt:Date.now()};
+    });
+  }
+  function setPending(value){updateActiveChat(session=>({...session,pending:typeof value==='function'?value(session.pending):value,updatedAt:Date.now()}));}
+  function setChatMode(mode){if(['chat','plan','agent'].includes(mode))updateActiveChat(session=>({...session,mode,updatedAt:Date.now()}));}
+  function projectKeyFor(project){return project?.owner&&project?.repo?`${project.owner.toLowerCase()}/${project.repo.toLowerCase()}@${project.branch||'main'}`:'local:orbit';}
+  function selectChat(id){
+    if(busy){setToast('Дождитесь завершения текущей операции, прежде чем переключать чат.');return;}
+    const target=chatState.sessions.find(session=>session.id===id);if(!target)return;
+    if(id===chatState.activeId){setMobilePanel('chat');setMobileMenu(false);return;}
+    const sameProject=activeChat?.projectKey===target.projectKey;
+    setChatState(prev=>({...prev,activeId:id,sessions:prev.sessions.map(session=>session.id===id?{...session,updatedAt:Date.now()}:session)}));
+    setMessage('');setShowReview(false);setMobilePanel('chat');setMobileMenu(false);
+    if(target.project?.owner&&target.project?.repo){setGh(target.project);localStorage.setItem('sborka-github',JSON.stringify(target.project));if(!sameProject)loadRepo(target.project,false);}
+    else if(!sameProject){setLoadedProjectKey('local:orbit');setFiles(initialFiles);setSelectedFile(initialFiles[0].path);setPreviewHtml(initialFiles[0].content);setPreviewUrl('');setPreviewPath('index.html');setPreviewIndexOptions([]);setPreviewMode('sample');setPreviewMessage('Демонстрационная страница локального проекта');}
+  }
+  function openActiveProject(){if(activeProjectRepo)loadRepo(activeChat.project);else{setShowSettings(true);setShowGithub(true);}}
+  function activateProjectChat(repoConfig){
+    const project={owner:repoConfig.owner,repo:repoConfig.repo,branch:repoConfig.branch||'main'};const projectKey=projectKeyFor(project);
+    if(activeChat?.projectKey===projectKey)return;
+    const existing=chatState.sessions.filter(session=>session.projectKey===projectKey).sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0))[0];
+    if(existing){setChatState(prev=>({...prev,activeId:existing.id}));setMessage('');setShowReview(false);return;}
+    const session=makeChatSession({projectKey,projectName:project.repo,project});
+    setChatState(prev=>({...prev,activeId:session.id,sessions:[...prev.sessions,session].slice(-40)}));setMessage('');setShowReview(false);
+  }
   useEffect(() => {
     if (!deviceSession) return;
     let stopped = false, timer, interval = deviceSession.interval || 5;
@@ -171,7 +244,7 @@ function App() {
     finally { setAuthBusy(false); }
   }
   function resetRepository() {
-    setFiles(initialFiles); setSelectedFile('src/App.jsx'); setPending(null); setMessages([]);
+    setLoadedProjectKey('local:orbit'); setFiles(initialFiles); setSelectedFile('src/App.jsx'); setPreviewPath('index.html'); setPreviewIndexOptions([]);
     setPreviewHtml(initialFiles.find(f=>f.path==='index.html')?.content || ''); setPreviewUrl(''); setPreviewMode('sample'); setPreviewMessage('Демонстрационная страница локального проекта');
   }
   function disconnectGithub() { localStorage.removeItem('sborka-gh-token'); localStorage.removeItem('sborka-github'); setGithubToken(''); setGithubRepos([]); setGh({ owner: '', repo: '', branch: 'main' }); setDeviceSession(null); resetRepository(); }
@@ -187,10 +260,12 @@ function App() {
     setActiveProfileId(id); setProfileName(profile.name); setConfig(profile.config); setApiKey(profile.key || '');
     localStorage.setItem('sborka-ai-profile-id', id);
     localStorage.setItem('sborka-config', JSON.stringify(profile.config)); localStorage.setItem('sborka-key', profile.key || '');
-    setModelCatalog([]); setModelListStatus({state:'idle',message:'Загрузите модели из API или введите их ID вручную'});
+    modelRequestId.current++; setModelCatalog([]); setModelListStatus({state:'idle',message:'Загрузите модели из API или введите их ID вручную'});
     setApiStatus({state:'unverified',message:'Подключение ещё не проверялось'}); setModelMenu(false);
+    if (profile.key && profile.config.baseUrl) loadAvailableModels({config:profile.config,key:profile.key});
   }
   function newProfile() {
+    modelRequestId.current++;
     setActiveProfileId(''); setProfileName(''); setConfig({...defaults}); setApiKey('');
     setModelCatalog([]); setModelListStatus({state:'idle',message:'Загрузите модели из API или введите их ID вручную'});
     setApiStatus({state:'unverified',message:'Подключение ещё не проверялось'});
@@ -227,19 +302,28 @@ function App() {
     }
     localStorage.setItem('sborka-config', JSON.stringify(config)); localStorage.setItem('sborka-key', apiKey);
     localStorage.setItem('sborka-github', JSON.stringify(gh)); localStorage.setItem('sborka-gh-token', githubToken);
+    if (!showGithub && apiKey.trim() && config.baseUrl.trim()) loadAvailableModels();
     setShowSettings(false); setShowApi(false); setShowGithub(false); setToast('Настройки сохранены на этом устройстве');
   }
-  function startNew() { setMessages([]); setPending(null); setMessage(''); setMobilePanel('chat'); setMobileMenu(false); }
-  function validApiUrl() { try { return new URL(config.baseUrl).protocol === 'https:'; } catch { return false; } }
+  function startNew() {
+    if(busy){setToast('Дождитесь завершения текущей операции, прежде чем создавать новый чат.');return;}
+    const project=activeChat?.project||{owner:'',repo:'',branch:'main'};
+    const session=makeChatSession({projectKey:activeChat?.projectKey||'local:orbit',projectName:activeChat?.projectName||'Orbit',project});
+    setChatState(prev=>({...prev,activeId:session.id,sessions:[...prev.sessions,session].slice(-40)}));
+    setMessage('');setShowReview(false);setMobilePanel('chat');setMobileMenu(false);
+  }
+  function validApiUrl(url = config.baseUrl) { try { return new URL(url).protocol === 'https:'; } catch { return false; } }
   function modelUrl() { return `${config.baseUrl.replace(/\/$/, '')}/chat/completions`; }
-  async function loadAvailableModels() {
-    if(!apiKey.trim()||!config.baseUrl.trim()){setModelListStatus({state:'error',message:'Сначала укажите базовый URL и API-ключ'});setApiStatus({state:'error',title:'Не хватает настроек',message:'Укажите URL шлюза и API-ключ.'});return;}
-    if (!validApiUrl()) { setModelListStatus({state:'error',message:'Укажите корректный HTTPS-адрес API.'}); return; }
+  async function loadAvailableModels(override) {
+    const cfg = override?.config || config, key = override?.config ? (override.key || '') : apiKey;
+    const requestId = ++modelRequestId.current;
+    if(!key.trim()||!cfg.baseUrl.trim()){setModelListStatus({state:'error',message:'Сначала укажите базовый URL и API-ключ'});setApiStatus({state:'error',title:'Не хватает настроек',message:'Укажите URL шлюза и API-ключ.'});return;}
+    if (!validApiUrl(cfg.baseUrl)) { setModelListStatus({state:'error',message:'Укажите корректный HTTPS-адрес API.'}); return; }
     setModelListStatus({state:'loading',message:'Запрашиваю /models — генерация токенов не выполняется…'});
     setApiStatus({state:'checking',title:'Проверка ключа',message:'Проверяю доступ к каталогу моделей без генерации…'});
     try{
-      const headers={Accept:'application/json',Authorization:`Bearer ${apiKey.trim()}`};
-      const url=`${config.baseUrl.replace(/\/$/,'')}/models`;
+      const headers={Accept:'application/json',Authorization:`Bearer ${key.trim()}`};
+      const url=`${cfg.baseUrl.replace(/\/$/,'')}/models`;
       let status,payload;
       if(Capacitor.isNativePlatform()){
         const response=await CapacitorHttp.get({url,headers,connectTimeout:15000,readTimeout:30000});
@@ -247,47 +331,86 @@ function App() {
       }else{
         const response=await fetch(url,{headers});status=response.status;const text=await response.text();try{payload=JSON.parse(text)}catch{payload={error:{message:text.slice(0,180)}};}
       }
+      if (requestId !== modelRequestId.current) return;
       if(status===404){setModelCatalog([]);setModelListStatus({state:'unsupported',message:'Этот шлюз не поддерживает каталог /models; проверьте URL и введите ID вручную.'});setApiStatus({state:'unverified',title:'Проверка без токенов недоступна',message:'Эндпоинт /models не найден. Для проверки чата потребуется тестовый запрос.'});return;}
       if(status<200||status>=300){const e=providerHttpError(status,payload?.error?.message||payload?.message||'');setApiStatus({state:'error',title:e.title,message:e.message});throw e;}
-      const models=(payload?.data||payload?.models||[]).map(item=>typeof item==='string'?item:item?.id).filter(id=>typeof id==='string'&&id.trim());
+      const models=extractModelIds(payload);
       if(!models.length){setModelCatalog([]);setModelListStatus({state:'unsupported',message:'Ключ принят, но шлюз не вернул список моделей. Введите точный ID модели вручную.'});setApiStatus({state:'verified',title:'Ключ принят без генерации',message:'GET /models ответил успешно. Доступ к генерации этим ключом отдельно не проверялся.'});return;}
       const unique=[...new Set(models)];
       const usable=unique.filter(id=>!/(embedding|embed|rerank|whisper|tts|audio|moderation)/i.test(id));
       const automaticModel=(usable.length?usable:unique)[0];
-      setModelCatalog(unique);
-      setConfig(prev=>({...prev,model:unique.includes(prev.model)?prev.model:automaticModel}));
-      setModelListStatus({state:'loaded',message:`Ключ принят · найдено ${unique.length} моделей; выбрана ${unique.includes(config.model)?config.model:automaticModel}`});
-      setApiStatus({state:'verified',title:'Ключ принят без генерации',message:`GET /models успешен. Автовыбрана ${unique.includes(config.model)?config.model:automaticModel}. Доступ к генерации отдельно не проверялся.`});
-    }catch(e){setModelListStatus({state:'error',message:e.message||'Не удалось загрузить модели'});}
+      const sorted=unique.sort((a,b)=>a.localeCompare(b));setModelCatalog(sorted);setModelSearch('');
+      setConfig(prev=>({...prev,model:sorted.includes(prev.model)?prev.model:automaticModel}));
+      setModelListStatus({state:'loaded',message:`Ключ принят · найдено ${unique.length} моделей; выбрана ${unique.includes(cfg.model)?cfg.model:automaticModel}`});
+      setApiStatus({state:'verified',title:'Ключ принят без генерации',message:`GET /models успешен. Автовыбрана ${unique.includes(cfg.model)?cfg.model:automaticModel}. Доступ к генерации отдельно не проверялся.`});
+    }catch(e){if(requestId !== modelRequestId.current)return;setModelListStatus({state:'error',message:e.message||'Не удалось загрузить модели'});setApiStatus({state:'error',title:e.title||'Ошибка соединения',message:e.message||'Не удалось загрузить модели'});}
   }
   async function checkForUpdates(showMessage=true) {
-    setUpdateInfo({state:'checking',message:'Проверяю GitHub Releases…'});
+    setUpdateInfo({state:'checking',message:'Проверяю версию по прямому манифесту…'});
     try {
-      const response=await fetch('https://api.github.com/repos/AlfaGideon/konstTGminiapp2/releases/latest',{headers:{Accept:'application/vnd.github+json'}});
-      if(response.status===404){const message='Релиз с обновлением пока не опубликован';setUpdateInfo({state:'none',message});if(showMessage)setToast(message);return;}
-      if(!response.ok)throw new Error(`GitHub API ${response.status}`);
-      const release=await response.json(),version=(release.tag_name||'').replace(/^v/i,'');
-      if(!version)throw new Error('Не удалось определить версию релиза');
-      const apk=(release.assets||[]).find(asset=>asset.name.toLowerCase().endsWith('.apk'));
+      let status,payload;
+      if(Capacitor.isNativePlatform()){
+        const response=await CapacitorHttp.get({url:latestReleaseManifestUrl,headers:{Accept:'application/json'},connectTimeout:12000,readTimeout:20000});
+        status=response.status;payload=typeof response.data==='string'?JSON.parse(response.data):response.data;
+      }else{
+        const response=await fetch(latestReleaseManifestUrl,{headers:{Accept:'application/json'}});
+        status=response.status;payload=await response.json();
+      }
+      if(status<200||status>=300)throw new Error(`сервер обновлений вернул ${status}`);
+      const version=String(payload?.version||'').replace(/^v/i,'');
+      if(!version)throw new Error('манифест не содержит номер версии');
+      const apkUrl=payload?.apkUrl===latestReleaseApkUrl?payload.apkUrl:latestReleaseApkUrl;
       if(compareVersions(version,appVersion)>0){
-        if(!apk)throw new Error(`В релизе ${version} не найден APK`);
-        const message=`Доступна версия ${version}`;setUpdateInfo({state:'available',version,url:release.html_url,apkUrl:apk.browser_download_url,message});if(showMessage)setToast(`${message}. Скачайте APK и подтвердите установку Android.`);
+        const message=`Доступна версия ${version}`;setUpdateInfo({state:'available',version,apkUrl,message});if(showMessage)setToast(`${message}. Скачайте APK и подтвердите установку Android.`);
       }else{const message=`Установлена актуальная версия ${appVersion}`;setUpdateInfo({state:'current',message});if(showMessage)setToast(message);}
-    }catch(e){const message=`Проверка обновлений не удалась: ${e.message}`;setUpdateInfo({state:'error',message});if(showMessage)setToast(message);}
+    }catch(e){const message=`Не удалось проверить номер версии (${e.message}). Можно скачать последний APK напрямую.`;setUpdateInfo({state:'error',message,apkUrl:latestReleaseApkUrl});if(showMessage)setToast(message);}
   }
-  async function openUpdatePage(){if(!updateInfo.url)return;try{await Browser.open({url:updateInfo.url});}catch{window.open(updateInfo.url,'_blank','noopener,noreferrer');}}
-  function invalidateApiStatus(clearModels=false) { setApiStatus({ state: 'unverified', message: 'Настройки изменены — проверьте подключение заново' }); if(clearModels){setModelCatalog([]);setModelListStatus({state:'idle',message:'Модели загрузятся из API без генерации токенов'});} }
+  async function downloadAndInstallUpdate(url=updateInfo.apkUrl||latestReleaseApkUrl){
+    if(!Capacitor.isNativePlatform()){window.location.assign(url);return;}
+    let progressListener;
+    setUpdateProgress(0);setUpdateInfo({state:'downloading',message:'Скачиваю APK во внутреннее хранилище…'});
+    try{
+      progressListener=await Filesystem.addListener('progress',event=>{
+        const percent=event.contentLength>0?Math.min(100,Math.floor(event.bytes/event.contentLength*100)):0;
+        setUpdateProgress(percent);setUpdateInfo({state:'downloading',message:percent?`Загрузка APK… ${percent}%`:'Загрузка APK…'});
+      });
+      await Filesystem.downloadFile({url,path:'app-latest.apk',directory:Directory.Cache,progress:true,connectTimeout:20000,readTimeout:120000});
+      const file=await Filesystem.stat({path:'app-latest.apk',directory:Directory.Cache});
+      if(file.size<100000)throw new Error('Файл слишком мал и не похож на APK; загрузка могла быть прервана.');
+      const {uri}=await Filesystem.getUri({path:'app-latest.apk',directory:Directory.Cache});
+      setUpdateInfo({state:'installing',message:'APK скачан. Открыл системное подтверждение установки Android.'});
+      await FileOpener.open({filePath:uri,contentType:'application/vnd.android.package-archive',openWithDefault:true});
+    }catch(e){
+      const detail=e?.message||'Не удалось скачать или открыть установщик';
+      setUpdateInfo({state:'error',apkUrl:latestReleaseApkUrl,message:`${detail}. Проверьте подключение и разрешение «Установка неизвестных приложений».`});
+      setToast(`Обновление: ${detail}`);
+    }finally{if(progressListener)await progressListener.remove().catch(()=>{});}
+  }
+  function invalidateApiStatus(clearModels=false) { setApiStatus({ state: 'unverified', message: 'Настройки изменены — проверьте подключение заново' }); if(clearModels){modelRequestId.current++;setModelCatalog([]);setModelSearch('');setModelListStatus({state:'idle',message:'Модели загрузятся из API без генерации токенов'});} }
+  function chooseChatModel(value){
+    if(value==='__settings'){setShowSettings(true);setShowGithub(false);setShowApi(true);return;}
+    invalidateApiStatus();const next={...config,model:value};setConfig(next);localStorage.setItem('sborka-config',JSON.stringify(next));
+    if(activeProfileId){const updated=profiles.map(p=>p.id===activeProfileId?{...p,config:next}:p);setProfiles(updated);localStorage.setItem('sborka-ai-profiles',JSON.stringify(updated));}
+  }
   function handleApiKeyChange(value){const key=value.trim().replace(/^Bearer\s+/i,'');setApiKey(key);invalidateApiStatus(true);if(key.startsWith('sk-lch-')&&config.provider!=='Lachuga'){setConfig({...config,provider:'Lachuga',baseUrl:'https://lachuga.shop/api/llm/v1',model:''});setToast('Шлюз Lachuga распознан; после сохранения автоматически загрузим модели.');}}
   async function testApiConnection(){await loadAvailableModels();}
   async function sendMessage(text = message) {
     const prompt = text.trim(); if (!prompt || busy) return;
+    if (activeProjectRepo && loadedProjectKey !== projectKeyFor(activeChat.project)) { setToast('Сначала откройте проект из GitHub, чтобы загрузить его файлы.'); return; }
     if (!apiKey) { setShowSettings(true); setShowGithub(false); setShowApi(true); setToast('Сначала добавьте API-ключ модели'); return; }
     if (!validApiUrl() || !config.model.trim()) { setShowSettings(true); setShowGithub(false); setToast('Укажите HTTPS-адрес API и ID модели'); return; }
-    setMessage(''); setBusy(true); setPending(null); setApiStatus({state:'checking',message:'Запрос отправлен выбранной модели…'});
+    setMessage(''); setBusy(true); setApiStatus({state:'checking',message:'Запрос отправлен выбранной модели…'});
     const next = [...chatMessages, { role: 'user', text: prompt, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) }];
     setMessages(next);
     const history = next.slice(-10).map(m => ({ role: m.role, content: m.text }));
-    const sys = `Ты AI-помощник внутри визуального конструктора приложений. Помогай менять код проекта безопасно и точно. Верни только корректный JSON без markdown в формате: {"message":"краткий ответ на русском","files":[{"path":"относительный путь","content":"полное содержимое файла"}]}. Если нужны изменения — включай полное новое содержимое каждого файла. Не создавай секреты, не добавляй вредоносные функции, не изменяй workflow, CI, скрипты публикации, конфигурацию доступа/авторизации без прямой просьбы. Пути только внутри проекта, без .., абсолютных путей, бинарных файлов. Не выполняй команды и не публикуй изменения. Если изменений не нужно — files: []. Текущие доступные файлы проекта: ${files.map(f => `${f.path}\n---\n${f.content}`).join('\n\n')}`;
+    const contextFiles=[...files];
+    if(chatMode==='agent'&&pending?.files){for(const proposedFile of pending.files){const existing=contextFiles.findIndex(file=>file.path===proposedFile.path);if(existing>=0)contextFiles[existing]=proposedFile;else contextFiles.push(proposedFile);}}
+    const modeInstructions=chatMode==='agent'
+      ?'РЕЖИМ АГЕНТА — действуй как самостоятельный профессиональный senior-разработчик: внимательно изучи доступные файлы и контекст переписки, определи причину и реализуй задачу целостно, сохраняя архитектуру и стиль проекта. Не ограничивайся советами, когда можно подготовить конкретные изменения. При неоднозначности выбери безопасный вариант и явно обозначь допущения; задай уточнение только если без ответа нельзя продолжить. Верни полный новый текст каждого изменяемого файла, а не фрагмент. После этого кратко перечисли изменения и необходимые проверки. Не утверждай, что запускал тесты или команды, если этого не было.'
+      :chatMode==='plan'
+        ?'РЕЖИМ ПЛАНА — не меняй файлы и не предлагай патчи. Составь ясный профессиональный план решения: цель, этапы, зависимости и риски/проверки. Учитывай контекст проекта и переписки.'
+        :'РЕЖИМ ОБЩЕНИЯ — отвечай на вопросы как обычный собеседник, помогай разобраться и обсуждай варианты. Не редактируй файлы и не создавай патчи.';
+    const sys = `${modeInstructions} Ты работаешь в проекте «${activeChat?.projectName||'Orbit'}». Верни только корректный JSON без markdown в формате: {"message":"ответ на русском","files":[{"path":"относительный путь","content":"полное содержимое файла"}]}. Для режимов общения и плана всегда верни files: []. В режиме агента включай файлы только если для выполнения задачи действительно нужны изменения. Пути только внутри проекта, без .., абсолютных путей и бинарных файлов. Не создавай секреты и вредоносные функции; не меняй workflow, CI, скрипты публикации и настройки доступа без прямой просьбы. Не запускай команды и не публикуй изменения: подготовь патч для проверки пользователем. Доступные файлы проекта ниже; не считай неуказанные файлы просмотренными:\n${contextFiles.map(f => `${f.path}\n---\n${f.content}`).join('\n\n')}`;
     try {
       const requestBody={model:config.model,messages:[{role:'system',content:sys},...history],temperature:0.25};
       let status,payload;
@@ -304,7 +427,7 @@ function App() {
       if (!answer.trim()) throw new Error('API вернул пустой ответ; проверьте доступность выбранной модели');
       setApiStatus({state:'verified',message:`Последний запрос выполнен · ${payload.model || config.model}`});
       let parsed; try { parsed = JSON.parse(answer); } catch { parsed = { message: answer, files: [] }; }
-      const proposals = Array.isArray(parsed.files) ? parsed.files.filter(f => typeof f.path === 'string' && typeof f.content === 'string' && !f.path.includes('..') && !f.path.startsWith('/')).slice(0, 8) : [];
+      const proposals = chatMode==='agent'&&Array.isArray(parsed.files) ? parsed.files.filter(f => typeof f.path === 'string' && typeof f.content === 'string' && !f.path.includes('..') && !f.path.startsWith('/')).slice(0, 8) : [];
       const proposed = { message: parsed.message || 'Подготовил изменения.', files: proposals };
       setMessages([...next, { role: 'assistant', text: proposed.message, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }), files: proposals.map(f => f.path) }]);
       if (proposals.length) { setPending(proposed); setSelectedFile(proposals[0].path); }
@@ -315,38 +438,77 @@ function App() {
   }
   async function loadRepo(repoConfig=gh, openFiles=true) {
     if (!githubToken || !repoConfig.owner || !repoConfig.repo) { setShowSettings(true); setShowGithub(true); return; }
-    setBusy(true); setPreviewUrl(''); setPreviewHtml(''); setPreviewMode('loading'); setPreviewMessage(`Загружаю ${repoConfig.owner}/${repoConfig.repo} из GitHub…`);
+    if(openFiles)activateProjectChat(repoConfig);
+    setBusy(true); setLoadedProjectKey(''); setFiles([]); setPreviewUrl(''); setPreviewHtml(''); setPreviewPath(''); setPreviewIndexOptions([]); setPreviewMode('loading'); setPreviewMessage(`Загружаю ${repoConfig.owner}/${repoConfig.repo} из GitHub…`);
     try {
       const headers = { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' };
       const base = `https://api.github.com/repos/${encodeURIComponent(repoConfig.owner)}/${encodeURIComponent(repoConfig.repo)}`;
       const r = await githubRequest(`${base}/git/trees/${encodeURIComponent(repoConfig.branch || 'main')}?recursive=1`, { headers });
       if (!r.ok) throw new Error(`GitHub API ${r.status}`);
       const data = await r.json();
-      const list = (data.tree || []).filter(f => f.type === 'blob' && /\.(jsx?|tsx?|css|html|json|md|svg)$/.test(f.path)).slice(0, 40);
-      const loaded = await Promise.all(list.map(async f => { const response = await githubRequest(`${base}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(repoConfig.branch || 'main')}`, { headers }); if (!response.ok) return null; const blob = await response.json(); return { path: f.path, content: new TextDecoder().decode(Uint8Array.from(atob(blob.content.replace(/\n/g, '')), c => c.charCodeAt(0))) }; }));
+      let treeEntries=data.tree||[];
+      if(data.truncated){
+        const pending=treeEntries.filter(item=>item.type==='tree'&&!item.path.includes('/')).map(item=>({sha:item.sha,path:item.path}));
+        const visited=new Set();let subtreeCount=0;
+        while(pending.length&&subtreeCount<500){
+          const batch=pending.splice(0,3).filter(item=>!visited.has(item.sha));
+          if(!batch.length)continue;
+          batch.forEach(item=>visited.add(item.sha));subtreeCount+=batch.length;
+          const found=await mapLimit(batch,3,async item=>{const response=await githubRequest(`${base}/git/trees/${encodeURIComponent(item.sha)}?recursive=1`,{headers});if(!response.ok)return null;return {parent:item.path,data:await response.json()};});
+          for(const subtree of found.filter(Boolean)){
+            const children=subtree.data.tree||[];
+            treeEntries.push(...children.map(item=>({...item,path:`${subtree.parent}/${item.path}`})));
+            if(subtree.data.truncated)pending.push(...children.filter(item=>item.type==='tree'&&!item.path.includes('/')).map(item=>({sha:item.sha,path:`${subtree.parent}/${item.path}`})));
+          }
+        }
+      }
+      treeEntries=[...new Map(treeEntries.map(item=>[item.path,item])).values()];
+      const textFiles=treeEntries.filter(f=>f.type==='blob'&&/\.(jsx?|tsx?|css|html|json|md|svg)$/i.test(f.path));
+      const indexPaths=textFiles.filter(f=>/(^|\/)index\.html$/i.test(f.path));
+      const rankIndex=(path)=>{const p=path.toLowerCase();if(/(^|\/)(dist|build|out)\//.test(p))return 0;if(p==='index.html')return 1;if(/(^|\/)apps\/[^/]+\/index\.html$/.test(p))return 2;return 3;};
+      indexPaths.sort((a,b)=>rankIndex(a.path)-rankIndex(b.path)||a.path.split('/').length-b.path.split('/').length||a.path.localeCompare(b.path));
+      const candidateIndexes=indexPaths.slice(0,10);
+      const candidateDirs=candidateIndexes.map(item=>item.path.includes('/')?item.path.split('/').slice(0,-1).join('/')+'/':'');
+      const nearScore=path=>candidateDirs.reduce((best,dir)=>dir&&path.startsWith(dir)?Math.min(best,dir.length):best,Number.MAX_SAFE_INTEGER);
+      const list=[...candidateIndexes,...textFiles.filter(f=>!candidateIndexes.includes(f)).sort((a,b)=>nearScore(a.path)-nearScore(b.path)||a.path.localeCompare(b.path))].slice(0,40);
+      const loaded = await mapLimit(list,4,async f => { const response = await githubRequest(`${base}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(repoConfig.branch || 'main')}`, { headers }); if (!response.ok) return null; const blob = await response.json(); if(!blob.content)return null; return { path: f.path, content: new TextDecoder().decode(Uint8Array.from(atob(blob.content.replace(/\n/g, '')), c => c.charCodeAt(0))) }; });
       const projectFiles = loaded.filter(Boolean); if (!projectFiles.length) throw new Error('Не удалось загрузить текстовые файлы репозитория');
-      let deployedUrl = '';
-      try { const pages = await githubRequest(`${base}/pages`, { headers }); if (pages.ok) deployedUrl = (await pages.json()).html_url || ''; } catch {}
-      const rootIndex = projectFiles.find(f => f.path.toLowerCase() === 'index.html');
-      setFiles(projectFiles); setSelectedFile(projectFiles[0].path);
+      const hasPagesWorkflow=treeEntries.some(item=>item.type==='blob'&&/^\.github\/workflows\/[^/]*pages[^/]*\.ya?ml$/i.test(item.path));
+      let deployedUrl='',pagesStatus=0;
+      try { const pages = await githubRequest(`${base}/pages`, { headers }); pagesStatus=pages.status; if (pages.ok) deployedUrl = (await pages.json()).html_url || ''; } catch {}
+      const rootIndex = projectFiles.filter(f=>/(^|\/)index\.html$/i.test(f.path)).sort((a,b)=>{const rank=p=>{p=p.toLowerCase();if(/(^|\/)(dist|build|out)\//.test(p))return 0;if(p==='index.html')return 1;if(/(^|\/)apps\/[^/]+\/index\.html$/.test(p))return 2;return 3;};return rank(a.path)-rank(b.path)||a.path.split('/').length-b.path.split('/').length||a.path.localeCompare(b.path);})[0];
+      setFiles(projectFiles); setLoadedProjectKey(projectKeyFor(repoConfig)); setSelectedFile(projectFiles[0].path); setPreviewIndexOptions(projectFiles.filter(f=>/(^|\/)index\.html$/i.test(f.path)).map(f=>f.path));
       if (deployedUrl) { setPreviewUrl(deployedUrl); setPreviewMode('deployed'); setPreviewMessage('Опубликованная GitHub Pages версия репозитория'); }
+      else if (hasPagesWorkflow) {
+        const expectedUrl=`https://${repoConfig.owner}.github.io/${repoConfig.repo}/`;
+        setPreviewUrl('');setPreviewHtml('');setPreviewPath(rootIndex?.path||'');setPreviewMode('pages-pending');
+        setPreviewMessage(pagesStatus===404?`Найден workflow публикации Pages, но GitHub API пока не видит включённый сайт (404). Включите Settings → Pages → Source: GitHub Actions и дождитесь успешного deploy. Ожидаемый адрес: ${expectedUrl}`:pagesStatus?`Найден workflow публикации Pages, но GitHub API вернул ${pagesStatus}; статус публикации не подтверждён. Проверьте Settings → Pages. Ожидаемый адрес: ${expectedUrl}`:`Найден workflow публикации Pages, но не удалось проверить статус сайта. Ожидаемый адрес: ${expectedUrl}`);
+      }
       else if (rootIndex) {
-        setPreviewUrl('');
-        const result = buildStaticPreview(rootIndex.content, projectFiles, repoConfig.owner, repoConfig.repo, repoConfig.branch || 'main');
-        if (result.ok) { setPreviewHtml(result.html); setPreviewMode('static'); setPreviewMessage('Предпросмотр index.html из выбранного репозитория'); }
+        setPreviewUrl(''); setPreviewPath(rootIndex.path);
+        const result = buildStaticPreview(rootIndex.content, projectFiles, repoConfig.owner, repoConfig.repo, repoConfig.branch || 'main', rootIndex.path);
+        if (result.ok) { setPreviewHtml(result.html); setPreviewPath(rootIndex.path); setPreviewMode('static'); setPreviewMessage(`Предпросмотр ${rootIndex.path} из выбранного репозитория`); }
         else { setPreviewHtml(''); setPreviewMode('build-required'); setPreviewMessage(result.reason); }
-      } else { setPreviewUrl(''); setPreviewHtml(''); setPreviewMode('missing'); setPreviewMessage('В корне репозитория не найден index.html. Для React/Vite-проекта сначала нужна сборка.'); }
+      } else { setPreviewUrl(''); setPreviewHtml(''); setPreviewMode('missing'); setPreviewMessage('В репозитории не найден index.html ни в корне, ни во вложенных папках. Для React/Vite-проекта сначала нужна сборка.'); }
       setToast(`Загружено ${projectFiles.length} файлов проекта`); if (openFiles) setMobilePanel('files');
     } catch (e) { setPreviewMode('error'); setPreviewMessage(`Не удалось загрузить выбранный репозиторий: ${e.message}. Проверьте доступ и попробуйте ещё раз.`); setToast(`GitHub: ${e.message}`); } finally { setBusy(false); }
   }
+  function selectRepoPreview(path){
+    const entry=files.find(file=>file.path===path);if(!entry)return;
+    const result=buildStaticPreview(entry.content,files,gh.owner,gh.repo,gh.branch||'main',entry.path);
+    setPreviewUrl('');setPreviewPath(entry.path);
+    if(result.ok){setPreviewHtml(result.html);setPreviewMode('static');setPreviewMessage(`Предпросмотр ${entry.path} из выбранного репозитория`);}
+    else{setPreviewHtml('');setPreviewMode('build-required');setPreviewMessage(result.reason);}
+  }
   async function publishChanges() {
-    if (!pending?.files?.length || !githubToken || !connectedRepo) { setShowSettings(true); setShowGithub(true); return; }
-    if (!confirm(`Опубликовать ${pending.files.length} файл(а) в ${gh.owner}/${gh.repo}, ветка ${gh.branch}? Будет создан коммит.`)) return;
+    const targetRepo=activeChat?.project;
+    if (!pending?.files?.length || !githubToken || !targetRepo?.owner || !targetRepo?.repo) { setShowSettings(true); setShowGithub(true); return; }
+    if (!confirm(`Опубликовать ${pending.files.length} файл(а) в ${targetRepo.owner}/${targetRepo.repo}, ветка ${targetRepo.branch}? Будет создан коммит.`)) return;
     setBusy(true);
     try {
       const headers = { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28' };
-      const base = `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}`;
-      const branchRes = await githubRequest(`${base}/git/ref/heads/${encodeURIComponent(gh.branch)}`, { headers }); if (!branchRes.ok) throw new Error(`Не удалось прочитать ветку: ${branchRes.status}`);
+      const base = `https://api.github.com/repos/${encodeURIComponent(targetRepo.owner)}/${encodeURIComponent(targetRepo.repo)}`;
+      const branchRes = await githubRequest(`${base}/git/ref/heads/${encodeURIComponent(targetRepo.branch)}`, { headers }); if (!branchRes.ok) throw new Error(`Не удалось прочитать ветку: ${branchRes.status}`);
       const branch = await branchRes.json(); const commitRes = await githubRequest(`${base}/git/commits/${branch.object.sha}`, { headers }); if (!commitRes.ok) throw new Error('Не удалось получить HEAD коммит');
       const latest = await commitRes.json(); const treeItems = [];
       for (const file of pending.files) {
@@ -356,7 +518,7 @@ function App() {
       }
       const treeRes = await githubRequest(`${base}/git/trees`, { method: 'POST', headers, body: JSON.stringify({ base_tree: latest.tree.sha, tree: treeItems }) }); if (!treeRes.ok) throw new Error('Не удалось собрать git tree'); const tree = await treeRes.json();
       const newCommitRes = await githubRequest(`${base}/git/commits`, { method: 'POST', headers, body: JSON.stringify({ message: 'AI: update project from Sborka', tree: tree.sha, parents: [latest.sha] }) }); if (!newCommitRes.ok) throw new Error('GitHub не создал коммит'); const newCommit = await newCommitRes.json();
-      const refRes = await githubRequest(`${base}/git/refs/heads/${encodeURIComponent(gh.branch)}`, { method: 'PATCH', headers, body: JSON.stringify({ sha: newCommit.sha }) }); if (!refRes.ok) throw new Error(`Коммит создан, но ветка не обновлена (${refRes.status})`);
+      const refRes = await githubRequest(`${base}/git/refs/heads/${encodeURIComponent(targetRepo.branch)}`, { method: 'PATCH', headers, body: JSON.stringify({ sha: newCommit.sha }) }); if (!refRes.ok) throw new Error(`Коммит создан, но ветка не обновлена (${refRes.status})`);
       setFiles(prev => { const map = new Map(prev.map(f => [f.path, f])); pending.files.forEach(f => map.set(f.path, f)); return [...map.values()]; });
       setPending(null); setShowReview(false); setToast('Изменения опубликованы в GitHub');
     } catch (e) { setToast(e.message); } finally { setBusy(false); }
@@ -365,38 +527,38 @@ function App() {
     <div className="side-top"><a className="wordmark" href="#"><span className="brand-mark"><img src="/icons/icon-192.png" alt=""/></span> сборка<span className="brand-dot">.</span></a><button className="icon-btn mobile-close" onClick={()=>setMobileMenu(false)}><X size={18}/></button></div>
     <button className="new-chat" onClick={startNew}><Plus size={16}/> Новый чат <span className="shortcut">⌘ K</span></button>
     <div className="side-label">ПРОЕКТ</div>
-    <button className="project-row" onClick={()=>setMobilePanel('files')}><span className="project-icon"><Code2 size={16}/></span><span className="project-label"><strong>{connectedRepo ? gh.repo : "Локальный проект"}</strong><small>{connectedRepo ? `${gh.owner}/${gh.repo}` : 'Локальный проект'}</small></span><ChevronDown size={15} className="muted-icon"/></button>
+    <button className="project-row" onClick={()=>setMobilePanel('files')}><span className="project-icon"><Code2 size={16}/></span><span className="project-label"><strong>{activeChat?.projectName||'Orbit'}</strong><small>{activeChat?.project?.owner?`${activeChat.project.owner}/${activeChat.project.repo}`:'Локальный проект Orbit'}</small></span><ChevronDown size={15} className="muted-icon"/></button>
     <div className="side-label history-label">ИСТОРИЯ <button className="tiny-add" onClick={startNew}><Plus size={14}/></button></div>
-    <div className="history-list"><div className="history-empty">История чатов пока не сохраняется</div></div>
-    <div className="side-bottom"><div className={`update-card ${updateInfo.state}`}><div className="update-card-copy"><RefreshCw size={15}/><span><b>Обновления приложения</b><small>{updateInfo.message}</small></span></div>{updateInfo.state==='available'?<button onClick={openUpdatePage}><Download size={13}/> Скачать {updateInfo.version}</button>:<button onClick={()=>checkForUpdates(true)} disabled={updateInfo.state==='checking'}>{updateInfo.state==='checking'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Проверить</button>}{updateInfo.state==='available'&&<small className="update-install-note">После загрузки Android попросит подтвердить установку.</small>}</div><div className="storage-note"><ShieldCheck size={16}/><span><b>Ваш код под контролем</b><small>Перед публикацией вы проверяете каждое изменение.</small></span></div><button className="profile-row" onClick={()=>{setMobileMenu(false);setShowSettings(true);setShowApi(true)}}><div className="avatar">С</div><span><b>Настройки AI-модели</b><small>API-адрес · модель · ключ</small></span><MoreHorizontal size={18}/></button></div>
+    <div className="history-list">{[...chatState.sessions].sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0)).map(session=><button key={session.id} className={`history-item ${session.id===chatState.activeId?'active':''}`} onClick={()=>selectChat(session.id)} title={`${session.projectName} · ${session.title}`}><MessageSquare size={14}/><span>{session.projectName}: {session.title}</span>{session.id===chatState.activeId&&<span className="history-dot"/>}</button>)}</div>
+    <div className="side-bottom"><div className={`update-card ${updateInfo.state}`}><div className="update-card-copy"><RefreshCw size={15}/><span><b>Обновления приложения</b><small>{updateInfo.message}</small></span></div>{updateInfo.state==='available'?<button onClick={()=>downloadAndInstallUpdate()}><Download size={13}/> Скачать и установить {updateInfo.version}</button>:updateInfo.state==='error'?<div className="update-actions"><button onClick={()=>downloadAndInstallUpdate()}><Download size={13}/> Скачать и установить APK</button><button onClick={()=>checkForUpdates(true)} title="Повторить проверку"><RefreshCw size={13}/></button></div>:updateInfo.state==='downloading'?<button disabled><LoaderCircle className="spin" size={13}/> Скачивание {updateProgress}%</button>:updateInfo.state==='installing'?<button onClick={()=>checkForUpdates(true)}><Check size={13}/> Проверить после установки</button>:<button onClick={()=>checkForUpdates(true)} disabled={updateInfo.state==='checking'}>{updateInfo.state==='checking'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Проверить</button>}{['available','error'].includes(updateInfo.state)&&<small className="update-install-note">APK скачивается внутри приложения; затем Android покажет подтверждение установки.</small>}</div><div className="storage-note"><ShieldCheck size={16}/><span><b>Ваш код под контролем</b><small>Перед публикацией вы проверяете каждое изменение.</small></span></div><button className="profile-row" onClick={()=>{setMobileMenu(false);setShowSettings(true);setShowApi(true)}}><div className="avatar">С</div><span><b>Настройки AI-модели</b><small>API-адрес · модель · ключ</small></span><MoreHorizontal size={18}/></button></div>
   </aside>;
   return <div className="app-frame">
     <Sidebar/>{mobileMenu && <button className="scrim" onClick={()=>setMobileMenu(false)} aria-label="Закрыть меню"/>}
     <main className="workspace">
-      <header className="topbar"><div className="top-left"><button className="icon-btn menu-trigger" onClick={()=>setMobileMenu(true)}><Menu size={19}/></button><span className="crumb">Мои проекты</span><ChevronRight size={14} className="muted-icon"/><span className="crumb current">{connectedRepo ? gh.repo : "Сборка AI"}</span><span className="top-branch"><GitBranch size={13}/>{gh.branch || 'main'}</span></div>
-        <div className="top-actions"><button className={`repo-pill ${connectedRepo&&githubToken ? 'is-connected' : ''}`} onClick={()=>{setShowSettings(true);setShowGithub(true)}}><Github size={15}/><span>{connectedRepo&&githubToken ? `${gh.owner}/${gh.repo}` : 'Подключить GitHub'}</span>{connectedRepo&&githubToken ? <span className="connected-dot"/> : <ArrowRight size={13}/>}</button><button className="settings-btn" onClick={()=>setShowSettings(true)}><Settings2 size={16}/><span>Настройки</span></button><div className="top-avatar">С</div></div>
+      <header className="topbar"><div className="top-left"><button className="icon-btn menu-trigger" onClick={()=>setMobileMenu(true)}><Menu size={19}/></button><span className="crumb">Мои проекты</span><ChevronRight size={14} className="muted-icon"/><span className="crumb current">{activeChat?.projectName||'Orbit'}</span><span className="top-branch"><GitBranch size={13}/>{activeChat?.project?.branch||'main'}</span></div>
+        <div className="top-actions"><button className={`repo-pill ${activeProjectRepo&&githubToken ? 'is-connected' : ''}`} onClick={()=>{setShowSettings(true);setShowGithub(true)}}><Github size={15}/><span>{activeProjectRepo&&githubToken ? `${activeChat.project.owner}/${activeChat.project.repo}` : githubToken?'Выбрать проект':'Подключить GitHub'}</span>{activeProjectRepo&&githubToken ? <span className="connected-dot"/> : <ArrowRight size={13}/>}</button><button className="settings-btn" onClick={()=>setShowSettings(true)}><Settings2 size={16}/><span>Настройки</span></button><div className="top-avatar">С</div></div>
       </header>
       <div className={`main-grid panel-${mobilePanel}`}>
-        <section className="file-panel"><div className="panel-head"><div><h3>Файлы проекта</h3><span>{files.length} файла</span></div><button className="icon-btn" title="Обновить из GitHub" onClick={loadRepo}><Cloud size={16}/></button></div>
-          <div className="tree"><div className="tree-folder"><ChevronDown size={14}/><span>⌁</span><b>orbit</b></div>{files.map(f=><button key={f.path} className={`file-row ${selectedFile===f.path?'selected':''}`} onClick={()=>setSelectedFile(f.path)}>{iconFor(f.path.split('/').at(-1))}<span>{f.path.split('/').at(-1)}</span>{pending?.files?.some(x=>x.path===f.path)&&<i/>}</button>)}</div>
+        <section className="file-panel"><div className="panel-head"><div><h3>Файлы проекта</h3><span>{files.length} файла</span></div><button className="icon-btn" title="Обновить проект" onClick={openActiveProject}><Cloud size={16}/></button></div>
+          <div className="tree"><div className="tree-folder"><ChevronDown size={14}/><span>⌁</span><b>{(activeChat?.projectName||'Orbit').toLowerCase()}</b></div>{files.map(f=><button key={f.path} className={`file-row ${selectedFile===f.path?'selected':''}`} onClick={()=>setSelectedFile(f.path)}>{iconFor(f.path.split('/').at(-1))}<span>{f.path.split('/').at(-1)}</span>{pending?.files?.some(x=>x.path===f.path)&&<i/>}</button>)}</div>
           <button className="add-file" onClick={()=>setToast('Попросите AI создать файл в чате')}><FilePlus2 size={15}/> Создать файл</button>
-          <div className="tree-bottom"><div className="tree-status"><span className={connectedRepo&&githubToken?'green-dot':'amber-dot'}/> {pending?.files?.length?'Есть изменения для проверки':connectedRepo&&githubToken?'GitHub подключён':'Локальный пример'}</div><button onClick={()=>setMobilePanel('chat')}><History size={14}/> История изменений</button></div>
+          <div className="tree-bottom"><div className="tree-status"><span className={activeProjectRepo&&githubToken?'green-dot':'amber-dot'}/> {pending?.files?.length?'Есть изменения для проверки':activeProjectRepo&&githubToken?'Проект подключён':'Локальный пример'}</div><button onClick={()=>setMobilePanel('chat')}><History size={14}/> История изменений</button></div>
           <div className="mobile-code-view"><div className="mobile-code-toolbar"><div><span>ФАЙЛ ПРОЕКТА</span><select aria-label="Выбрать файл" value={selectedFile} onChange={e=>setSelectedFile(e.target.value)}>{files.map(f=><option key={f.path} value={f.path}>{f.path}</option>)}</select></div><button onClick={()=>{setMessage(`Измени файл ${selectedFile}: `);setMobilePanel('chat')}}><Sparkles size={14}/> Изменить через AI</button></div><pre>{currentFile?.content || 'Выберите файл проекта'}</pre></div>
         </section>
-        <section className="conversation-panel"><div className="chat-head"><div><span className="ai-badge"><Sparkles size={14}/></span><div><h2>AI-конструктор</h2><p>Создаём вместе, публикуете вы</p></div></div><div className="chat-head-actions"><span className="model-tag" title={apiStatus.message}><span className={`model-dot ${apiStatus.state}`}/>{config.model}</span><button className="icon-btn" onClick={()=>setShowSettings(true)} title="Настройки модели"><MoreHorizontal size={18}/></button></div></div>
+        <section className="conversation-panel"><div className="chat-head"><div><span className="ai-badge"><Sparkles size={14}/></span><div><h2>AI-конструктор</h2><p>{activeChat?.title||'Новый чат'}</p></div></div><div className="chat-head-actions"><span className="model-tag" title={apiStatus.message}><span className={`model-dot ${apiStatus.state}`}/>{config.model}</span><button className="icon-btn" onClick={()=>setShowSettings(true)} title="Настройки модели"><MoreHorizontal size={18}/></button></div></div>
           <div className="messages" id="messages">
-            {chatMessages.length===0 && <div className="welcome"><div className="welcome-orbit"><span/><Sparkles size={29}/></div><span className="eyebrow">ВАША ИДЕЯ. ВАШ КОД.</span><h1>Что будем<br/><em>создавать?</em></h1><p>Расскажите о задаче — помогу разобраться с кодом и предложу изменения.</p><button className="welcome-repo" onClick={()=>{setShowSettings(true);setShowGithub(true)}}><span className={connectedRepo&&githubToken?'green-dot':'amber-dot'}/>{connectedRepo&&githubToken?`${gh.owner}/${gh.repo}`:'Подключить GitHub'}</button><div className="suggestions"><button onClick={()=>sendMessage('Объясни структуру и назначение этого проекта')}><Code2 size={14}/> Объяснить проект <ArrowRight size={13}/></button><button onClick={()=>{setMessage('Помоги найти и исправить ошибку: ');}}><Zap size={14}/> Исправить ошибку <ArrowRight size={13}/></button><button onClick={()=>sendMessage('Улучши дизайн и адаптацию интерфейса для телефона')}><Sparkles size={14}/> Улучшить дизайн <ArrowRight size={13}/></button><button onClick={()=>sendMessage('Предложи безопасный рефакторинг проекта')}><RefreshCw size={14}/> Рефакторинг <ArrowRight size={13}/></button></div><div className="trust-note"><LockKeyhole size={13}/> Изменения не попадут в GitHub без вашего подтверждения</div></div>}
+            {chatMessages.length===0 && <div className="welcome"><div className="welcome-orbit"><span/><Sparkles size={19}/></div><span className="eyebrow">{chatMode==='agent'?'ПРОФЕССИОНАЛЬНЫЙ РЕЖИМ АГЕНТА':chatMode==='plan'?'РЕЖИМ ПЛАНИРОВАНИЯ':'СВОБОДНОЕ ОБЩЕНИЕ'}</span><h1>{chatMode==='agent'?<>Что нужно<br/><em>реализовать?</em></>:chatMode==='plan'?<>С чего<br/><em>начнём?</em></>:<>О чём<br/><em>поговорим?</em></>}</h1><p>{chatMode==='agent'?'Опишите задачу. Агент изучит файлы проекта и подготовит цельное решение для вашей проверки.':chatMode==='plan'?'Опишите цель — составлю пошаговый план с рисками и проверками, не меняя код.':'Задавайте вопросы, разбирайтесь в идеях и обсуждайте проект без изменения файлов.'}</p><div className="suggestions"><button onClick={()=>sendMessage(chatMode==='agent'?'Изучи проект, найди самое важное улучшение и подготовь его как набор изменений.':chatMode==='plan'?'Составь план улучшения проекта: цель, этапы, риски и проверки.':'Объясни, как устроен текущий проект и с чего начать работу.')}><Sparkles size={14}/>{chatMode==='agent'?'Проанализировать и улучшить проект':chatMode==='plan'?'Составить план работы':'Объяснить структуру проекта'}<ArrowRight size={13}/></button><button onClick={()=>sendMessage(chatMode==='agent'?'Проверь адаптивность проекта и подготовь необходимые исправления.':chatMode==='plan'?'Составь план улучшения мобильной версии с этапами и критериями готовности.':'Как лучше адаптировать проект для мобильных устройств?')}><Zap size={14}/>{chatMode==='agent'?'Улучшить мобильную версию':chatMode==='plan'?'План мобильной версии':'Обсудить мобильную версию'}<ArrowRight size={13}/></button></div><div className="trust-note"><LockKeyhole size={13}/>{chatMode==='agent'?'Все изменения сначала появятся на проверку':'Файлы проекта не изменяются в этом режиме'}</div></div>}
             {chatMessages.map((m,i)=><div className={`message ${m.role} ${m.error?'error':''}`} key={i}><div className="message-icon">{m.role==='assistant'?<Sparkles size={14}/>:<span>С</span>}</div><div className="message-content"><div className="message-meta"><b>{m.role==='assistant'?'Сборка AI':'Вы'}</b><span>{m.time}</span></div><p>{m.text}</p>{m.files?.length>0&&<div className="changed-card"><div className="changed-title"><span><FileCode2 size={14}/> Изменения готовы</span><small>{m.files.length} файла</small></div>{m.files.map(f=><button key={f} className="changed-file" onClick={()=>{setSelectedFile(f);setMobilePanel('files')}}>{iconFor(f.split('/').at(-1))}<span>{f}</span><span className="diff-count">+{pending?.files?.find(x=>x.path===f)?.content?.split('\n').length || 12}</span></button>)}<div className="review-hint"><ShieldCheck size={13}/> Проверьте код перед публикацией</div></div>}{m.error&&<button className="retry-button" onClick={()=>sendMessage('Повтори последнее действие')}>Повторить</button>}</div></div>)}
             {busy&&<div className="message assistant"><div className="message-icon"><Sparkles size={14}/></div><div className="thinking"><span className="thinking-dots"><i/><i/><i/></span><span>Анализирую проект и готовлю решение…</span></div></div>}
             <div className="bottom-anchor"/>
           </div>
-          <div className="composer-wrap"><div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder="Опишите, что хотите изменить…" rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast('Вводите запрос обычным языком — AI подготовит код')}><Plus size={16}/></button><div className="model-switch"><button className="model-switch-button" onClick={()=>setModelMenu(!modelMenu)} disabled={busy} aria-expanded={modelMenu}><span className={`model-dot ${apiStatus.state}`}/><span>{config.model || 'Выбрать модель'}</span><ChevronDown size={14}/></button>{modelMenu&&<div className="model-popover"><div className="model-popover-title">ПОДКЛЮЧЕНИЯ AI</div>{profiles.length ? profiles.map(p=><button key={p.id} onClick={()=>selectProfile(p.id)}><span><b>{p.name}</b><small>{p.config.provider} · {p.config.model || 'Модель не указана'}</small></span>{activeProfileId===p.id&&<Check size={15}/>}</button>):<p>Сохранённых подключений пока нет</p>}<button className="model-add" onClick={()=>{setModelMenu(false);setShowSettings(true);setShowGithub(false);setShowApi(true)}}><Plus size={15}/> Настроить подключения</button></div>}</div></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">AI может ошибаться. Проверяйте предлагаемый код перед публикацией.</div></div>
+          <div className="composer-wrap"><div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder={chatMode==='agent'?'Опишите задачу для агента-программиста…':chatMode==='plan'?'Какой результат нужно спланировать?':'Напишите сообщение…'} rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast(chatMode==='agent'?'Опишите задачу профессиональному AI-агенту':chatMode==='plan'?'Опишите цель — я составлю план без правок':'Задайте любой вопрос')} title="Подсказка"><Plus size={16}/></button><select className="composer-mode-select" value={chatMode} onChange={e=>setChatMode(e.target.value)} aria-label="Режим ответа"><option value="chat">Общение</option><option value="plan">План</option><option value="agent">Агент</option></select><select className="composer-model-select" value={config.model||'__settings'} onChange={e=>chooseChatModel(e.target.value)} aria-label="Модель AI">{config.model&&!modelCatalog.includes(config.model)&&<option value={config.model}>{config.model}</option>}{modelCatalog.map(id=><option key={id} value={id}>{id}</option>)}<option value="__settings">Настроить модель…</option></select><button className="profile-shortcut" title="Подключения AI" onClick={()=>{setShowSettings(true);setShowGithub(false);setShowApi(true)}}><Settings2 size={15}/></button><span className="safe-label"><LockKeyhole size={12}/>{chatMode==='agent'?'Правки ждут проверки':chatMode==='plan'?'Без изменений кода':'Обычный диалог'}</span></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">{chatMode==='agent'?'Агент подготовит изменения; перед отправкой в GitHub вы проверите каждый файл.':chatMode==='plan'?'План не меняет файлы проекта.':'Обычный диалог не вносит изменений в файлы.'}</div></div>
         </section>
-        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools"><button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={()=>loadRepo()} title="Обновить из GitHub"><LoaderCircle size={15}/></button><button className="icon-btn" onClick={()=>previewUrl&&window.open(previewUrl,'_blank','noopener,noreferrer')} disabled={!previewUrl} title="Открыть опубликованную версию"><ExternalLink size={14}/></button></div></div>
-          <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/>{previewUrl?previewUrl.replace(/^https?:\/\//,''):previewMode==='sample'?'Локальный index.html':connectedRepo?`${gh.owner}/${gh.repo}/index.html`:'Репозиторий не загружен'}</div><MoreHorizontal size={15}/></div><div className={`browser-content ${previewHtml||previewUrl?'has-preview':'empty-preview'}`}>{previewUrl?<iframe className="live-preview-frame" src={previewUrl} title="Опубликованный предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:previewHtml?<iframe className="live-preview-frame" srcDoc={previewHtml} title="HTML предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:<div className="preview-empty"><div className="preview-empty-icon"><Code2 size={20}/></div><h3>{previewMode==='build-required'?'Нужна сборка проекта':previewMode==='loading'?'Загружаю репозиторий…':previewMode==='error'?'Не удалось загрузить проект':'Предпросмотр пока недоступен'}</h3><p>{previewMessage}</p>{connectedRepo&&previewMode!=='loading'&&<button onClick={loadRepo}><Cloud size={14}/> Проверить репозиторий</button>}</div>}</div></div>
-          <div className="preview-foot"><span><span className={['build-required','missing','error'].includes(previewMode)?'amber-dot':'green-dot'}/>{previewMode==='deployed'?'Опубликовано · GitHub Pages':previewMode==='static'?'index.html из репозитория':previewMode==='sample'?'Пример проекта':previewMode==='build-required'?'Требуется сборка':previewMode==='missing'?'Нет index.html':previewMode==='loading'?'Загрузка…':previewMode==='error'?'Ошибка загрузки':'Предпросмотр'}</span><button onClick={()=>connectedRepo&&setMobilePanel('files')}><GitBranch size={13}/> {gh.branch || 'main'}</button></div>
+        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools">{previewIndexOptions.length>1&&!previewUrl&&previewMode!=='pages-pending'&&<select className="preview-index-select" aria-label="Выбрать HTML-страницу" value={previewPath} onChange={e=>selectRepoPreview(e.target.value)}>{previewIndexOptions.map(path=><option key={path} value={path}>{path}</option>)}</select>}<button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={openActiveProject} title="Обновить проект"><LoaderCircle size={15}/></button><button className="icon-btn" onClick={()=>previewUrl&&window.open(previewUrl,'_blank','noopener,noreferrer')} disabled={!previewUrl} title="Открыть опубликованную версию"><ExternalLink size={14}/></button></div></div>
+          <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/>{previewUrl?previewUrl.replace(/^https?:\/\//,''):previewMode==='sample'?'Локальный index.html':activeProjectRepo?`${activeChat.project.owner}/${activeChat.project.repo}/${previewPath}`:'Локальный проект Orbit'}</div><MoreHorizontal size={15}/></div><div className={`browser-content ${previewHtml||previewUrl?'has-preview':'empty-preview'}`}>{previewUrl?<iframe className="live-preview-frame" src={previewUrl} title="Опубликованный предпросмотр проекта" sandbox="allow-scripts allow-same-origin" referrerPolicy="no-referrer"/>:previewHtml?<iframe className="live-preview-frame" srcDoc={previewHtml} title="HTML предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:<div className="preview-empty"><div className="preview-empty-icon"><Code2 size={20}/></div><h3>{previewMode==='pages-pending'?'Ожидается публикация GitHub Pages':previewMode==='build-required'?'Нужна сборка проекта':previewMode==='loading'?'Загружаю репозиторий…':previewMode==='error'?'Не удалось загрузить проект':'Предпросмотр пока недоступен'}</h3><p>{previewMessage}</p>{previewMode!=='loading'&&<button onClick={openActiveProject}><Cloud size={14}/> {activeProjectRepo?'Проверить проект':'Подключить проект'}</button>}</div>}</div></div>
+          <div className="preview-foot"><span><span className={['build-required','missing','error','pages-pending'].includes(previewMode)?'amber-dot':'green-dot'}/>{previewMode==='deployed'?'Опубликовано · GitHub Pages':previewMode==='pages-pending'?'Ожидается публикация Pages':previewMode==='static'?`${previewPath} из репозитория`:previewMode==='sample'?'Пример проекта':previewMode==='build-required'?'Требуется сборка':previewMode==='missing'?'Нет index.html':previewMode==='loading'?'Загрузка…':previewMode==='error'?'Ошибка загрузки':'Предпросмотр'}</span><button onClick={()=>activeProjectRepo&&setMobilePanel('files')}><GitBranch size={13}/> {activeChat?.project?.branch||'main'}</button></div>
           <div className="activity-card"><div className="activity-title"><span><Activity size={14}/> Активность</span><button onClick={()=>setToast('Последние изменения проекта появятся здесь')}><MoreHorizontal size={17}/></button></div><div className="activity-empty"><div className="activity-symbol"><GitPullRequest size={16}/></div><p>Здесь появятся ваши изменения</p><small>Каждый одобренный коммит будет в истории</small></div></div>
-          <div className="publish-card"><div className="publish-card-top"><span className="publish-icon"><Github size={15}/></span><span><b>Ваш код. Ваш репозиторий.</b><small>AI не публикует без вашего согласия</small></span></div><button className="publish-card-button" onClick={()=>connectedRepo ? loadRepo() : (setShowSettings(true), setShowGithub(true))}>{connectedRepo?'Синхронизировать проект':'Подключить GitHub'} <ArrowRight size={14}/></button></div>
+          <div className="publish-card"><div className="publish-card-top"><span className="publish-icon"><Github size={15}/></span><span><b>Ваш код. Ваш репозиторий.</b><small>AI не публикует без вашего согласия</small></span></div><button className="publish-card-button" onClick={()=>activeProjectRepo ? loadRepo(activeChat.project) : (setShowSettings(true), setShowGithub(true))}>{activeProjectRepo?'Синхронизировать проект':'Подключить GitHub'} <ArrowRight size={14}/></button></div>
         </section>
       </div>
       {pending?.files?.length>0&&<div className="review-bar"><div className="review-bar-icon"><Sparkles size={15}/></div><div className="review-bar-text"><b>Есть изменения на проверку</b><span>{pending.files.length} файл{pending.files.length===1?'':'а'} · Не опубликовано</span></div><button className="review-button" onClick={()=>{setReviewPath(pending.files[0].path);setShowReview(true)}}><Eye size={14}/> Посмотреть</button><button className="discard-button" onClick={()=>{setPending(null);setToast('Предложение отклонено')}} title="Отклонить"><Trash2 size={15}/></button><button className="commit-button" disabled={busy} onClick={()=>{setReviewPath(pending.files[0].path);setShowReview(true)}}><Github size={14}/> Проверить и отправить</button></div>}
@@ -404,7 +566,7 @@ function App() {
     {showReview&&pending&&<div className="modal-backdrop review-backdrop" onClick={()=>setShowReview(false)}><div className="review-modal" onClick={e=>e.stopPropagation()}><div className="review-modal-head"><div><span className="modal-icon"><ShieldCheck size={17}/></span><div><h2>Проверьте изменения</h2><p>Ничего не попадёт в GitHub, пока вы не подтвердите</p></div></div><button className="icon-btn" onClick={()=>setShowReview(false)}><X size={18}/></button></div><div className="review-file-tabs">{pending.files.map(f=><button key={f.path} className={reviewPath===f.path?'selected':''} onClick={()=>setReviewPath(f.path)}>{iconFor(f.path.split('/').at(-1))}{f.path}</button>)}</div>{(()=>{const change=pending.files.find(f=>f.path===reviewPath)||pending.files[0];const original=files.find(f=>f.path===change.path)?.content||'';return <div className="code-review"><div className="code-column"><div className="code-column-head"><span className="red-mark">−</span> ТЕКУЩАЯ ВЕРСИЯ <small>{original.split('\n').length} строк</small></div><pre>{original||'Новый файл — ещё не существует'}</pre></div><div className="code-column proposed"><div className="code-column-head"><span className="green-mark">+</span> ПРЕДЛОЖЕНО AI <small>можно редактировать</small></div><textarea spellCheck="false" value={change.content} onChange={e=>setPending(p=>({...p,files:p.files.map(f=>f.path===change.path?{...f,content:e.target.value}:f)}))}/></div></div>})()}<div className="review-modal-footer"><span><LockKeyhole size={13}/> Проверьте изменения перед публикацией</span><div><button className="reject-review" onClick={()=>{setPending(null);setShowReview(false);setToast('Предложение отклонено')}}>Отклонить</button><button className="commit-button" disabled={busy} onClick={publishChanges}><Github size={14}/>{busy?'Публикую…':'Опубликовать в GitHub'}</button></div></div></div></div>}
     {showSettings&&<div className="modal-backdrop" onClick={()=>{setShowSettings(false);setShowApi(false);setShowGithub(false)}}><div className="settings-modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="modal-icon"><Settings2 size={17}/></span><div><h2>Настройки проекта</h2><p>Подключите AI и GitHub</p></div></div><button className="icon-btn" onClick={()=>{setShowSettings(false);setShowApi(false);setShowGithub(false)}}><X size={18}/></button></div>
       <div className="settings-tabs"><button className={!showGithub?'selected':''} onClick={()=>{setShowGithub(false);setShowApi(true)}}><Bot size={15}/> AI-модель</button><button className={showGithub?'selected':''} onClick={()=>{setShowGithub(true);setShowApi(false)}}><Github size={15}/> GitHub</button></div>
-      {!showGithub?<div className="modal-body"><div className="connections-heading"><div><b>Подключения нейросетей</b><small>Добавьте несколько API и переключайтесь между ними в чате</small></div><button onClick={newProfile}><Plus size={14}/> Добавить</button></div>{profiles.length>0&&<><div className="field-label">Сохранённое подключение</div><select value={activeProfileId} onChange={e=>e.target.value?selectProfile(e.target.value):newProfile()}><option value="">Новое подключение</option>{profiles.map(p=><option key={p.id} value={p.id}>{p.name} · {p.config.model || p.config.provider}</option>)}</select></>}<div className="field-label">Название подключения</div><input value={profileName} placeholder="Например, DeepSeek для кода" onChange={e=>setProfileName(e.target.value)}/><div className="field-label">Провайдер модели</div><select value={config.provider} onChange={e=>{invalidateApiStatus(true);setApiKey('');const v=e.target.value;setConfig(v==='Lachuga'?{provider:v,baseUrl:'https://lachuga.shop/api/llm/v1',model:''}:v==='DeepSeek'?{provider:v,baseUrl:'https://api.deepseek.com',model:'deepseek-chat'}:v==='OpenAI'?{provider:v,baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini'}:{provider:v,baseUrl:'',model:''})}}><option>Lachuga</option><option>DeepSeek</option><option>OpenAI</option><option>OpenAI-совместимый API</option></select><div className="field-label">Адрес API</div><input value={config.baseUrl} placeholder="https://api.example.com/v1" onChange={e=>{invalidateApiStatus(true);setConfig({...config,baseUrl:e.target.value})}}/><div className="field-label">ID модели / версия</div><div className="model-input-row"><input list="provider-model-catalog" value={config.model} placeholder="Загрузите список или введите ID" onChange={e=>{invalidateApiStatus();setConfig({...config,model:e.target.value})}}/><button onClick={loadAvailableModels} disabled={modelListStatus.state==='loading'}>{modelListStatus.state==='loading'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Список моделей</button></div><datalist id="provider-model-catalog">{modelCatalog.map(id=><option key={id} value={id}/>)}</datalist><div className={`model-list-status ${modelListStatus.state}`}>{modelListStatus.message}</div><div className="field-label">API-ключ</div><div className="secret-input"><input type={showApiKey?'text':'password'} value={apiKey} placeholder="Вставьте ключ провайдера" onChange={e=>handleApiKeyChange(e.target.value)}/><button onClick={()=>setShowApiKey(!showApiKey)}>{showApiKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div><div className={`api-status-card ${apiStatus.state}`}><span className="api-status-indicator"/><span className="api-status-copy"><b>{apiStatus.state==='verified'?(apiStatus.title||'Подключение подтверждено'):apiStatus.state==='checking'?(apiStatus.title||'Проверка подключения…'):apiStatus.state==='error'?(apiStatus.title||'Ошибка подключения'):(apiStatus.title||'Подключение не проверено')}</b><small>{apiStatus.message}</small></span><button className="api-test-button" onClick={testApiConnection} disabled={apiStatus.state==='checking'}>{apiStatus.state==='checking'?<LoaderCircle className="spin" size={14}/>:<RefreshCw size={14}/>} Проверить ключ</button></div><div className="api-test-disclaimer">Проверка ключа выполняет только GET /models и не отправляет запрос на генерацию; доступ к чату проверяется первым реальным сообщением.</div><div className="security-notice"><LockKeyhole size={15}/><span><b>Ключ хранится только на устройстве</b><small>Ключ хранится незашифрованным в localStorage браузера / WebView. Не используйте общее устройство. Ключ отправляется только выбранному API, не в GitHub.</small></span></div>{activeProfileId&&<button className="delete-profile" onClick={deleteProfile}><Trash2 size={14}/> Удалить подключение и ключ</button>}</div>:<div className="modal-body">{!githubToken?<><div className="github-oauth-card"><div className="github-big"><Github size={25}/></div><div><b>Войти через GitHub</b><p>Откроется официальный GitHub. Подтвердите вход — приложение само получит список ваших репозиториев.</p></div><button className="github-login-button" onClick={startGithubLogin} disabled={authBusy||!!deviceSession}>{authBusy?<LoaderCircle className="spin" size={17}/>:<Github size={17}/>} {deviceSession?'Ожидаем подтверждения…':'Продолжить с GitHub'} <ArrowRight size={15}/></button></div>{deviceSession&&<div className="github-device-code"><span>Введите этот одноразовый код на GitHub</span><strong>{deviceSession.userCode}</strong><a href={deviceSession.verificationUri} target="_blank" rel="noreferrer" onClick={e=>{e.preventDefault();Browser.open({url:deviceSession.verificationUri})}}>Открыть страницу подтверждения <ExternalLink size={13}/></a><small>После подтверждения вернитесь сюда — вход завершится автоматически.</small></div>}{!githubClientId&&<div className="security-notice amber"><ShieldCheck size={15}/><span><b>Нужно один раз включить OAuth для приложения</b><small>Нужен GitHub OAuth App с включённым Device Flow. Пользователю не нужно копировать токены.</small></span></div>}</>:<><div className="github-connected"><div className="connected-check"><Check size={17}/></div><div><b>Вход GitHub сохранён</b><small>Доступ к репозиториям проверяется при загрузке списка.</small></div><button className="disconnect-button" onClick={disconnectGithub}>Выйти</button></div><div className="field-label">Репозиторий</div><select className="repo-select" value={connectedRepo?`${gh.owner}/${gh.repo}`:''} onChange={e=>chooseGithubRepo(e.target.value)}><option value="">Выберите репозиторий…</option>{connectedRepo&&!githubRepos.some(r=>r.full_name===`${gh.owner}/${gh.repo}`)&&<option value={`${gh.owner}/${gh.repo}`}>{gh.owner}/{gh.repo} · сохранённый</option>}{githubRepos.map(r=><option key={r.id} value={r.full_name}>{r.full_name}{r.private?' · приватный':''}</option>)}</select><div className={`repo-status ${repoStatus.state}`} role="status"><span>{repoStatus.message}</span><button onClick={()=>loadGithubRepos()} disabled={repoStatus.state==='loading'}><RefreshCw size={13} className={repoStatus.state==='loading'?'spin':''}/> Обновить список</button></div>{connectedRepo&&<div className="selected-repo-card"><div><GitBranch size={14}/><span>Ветка</span></div><b>{gh.branch}</b><button onClick={()=>{setShowSettings(false);loadRepo()}}>Открыть проект <ArrowRight size={14}/></button></div>}<div className="security-notice"><ShieldCheck size={15}/><span><b>Публикация только после проверки</b><small>Изменения коммитятся в выбранный репозиторий только после вашего подтверждения.</small></span></div></>}<details className="pat-section"><summary><KeyRound size={15}/> Подключить персональный токен (необязательно)</summary><p>Если стандартному входу не хватает прав, используйте токен с минимально необходимыми разрешениями на GitHub. Токен заменит текущий способ входа только после проверки.</p><div className="secret-input"><input type={showGithubKey?'text':'password'} value={githubPat} autoComplete="off" placeholder="Персональный токен GitHub" onChange={e=>{setGithubPat(e.target.value);setPatError('')}}/><button aria-label={showGithubKey?'Скрыть токен':'Показать токен'} onClick={()=>setShowGithubKey(!showGithubKey)}>{showGithubKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div>{patError&&<p className="pat-error" role="alert">{patError}</p>}<button className="pat-connect" onClick={connectGithubPat} disabled={patBusy}>{patBusy?'Проверяем…':'Проверить и подключить токен'}</button><small>Токен хранится незашифрованным в localStorage этого устройства. Удалите его кнопкой «Выйти».</small></details></div>}
+      {!showGithub?<div className="modal-body"><div className="connections-heading"><div><b>Подключения нейросетей</b><small>Добавьте несколько API и переключайтесь между ними в чате</small></div><button onClick={newProfile}><Plus size={14}/> Добавить</button></div>{profiles.length>0&&<><div className="field-label">Сохранённое подключение</div><select value={activeProfileId} onChange={e=>e.target.value?selectProfile(e.target.value):newProfile()}><option value="">Новое подключение</option>{profiles.map(p=><option key={p.id} value={p.id}>{p.name} · {p.config.model || p.config.provider}</option>)}</select></>}<div className="field-label">Название подключения</div><input value={profileName} placeholder="Например, DeepSeek для кода" onChange={e=>setProfileName(e.target.value)}/><div className="field-label">Провайдер модели</div><select value={config.provider} onChange={e=>{invalidateApiStatus(true);setApiKey('');const v=e.target.value;setConfig(v==='Lachuga'?{provider:v,baseUrl:'https://lachuga.shop/api/llm/v1',model:''}:v==='DeepSeek'?{provider:v,baseUrl:'https://api.deepseek.com',model:'deepseek-chat'}:v==='OpenAI'?{provider:v,baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini'}:{provider:v,baseUrl:'',model:''})}}><option>Lachuga</option><option>DeepSeek</option><option>OpenAI</option><option>OpenAI-совместимый API</option></select><div className="field-label">Адрес API</div><input value={config.baseUrl} placeholder="https://api.example.com/v1" onChange={e=>{invalidateApiStatus(true);setConfig({...config,baseUrl:e.target.value})}}/><div className="field-label">Модель / версия</div>{modelCatalog.length>0&&<input className="model-search" type="search" value={modelSearch} placeholder={`Найти в списке (${modelCatalog.length})`} onChange={e=>setModelSearch(e.target.value)}/>}<div className="model-input-row">{modelCatalog.length>0?<select className="model-select" value={modelCatalog.includes(config.model)?config.model:'__manual'} onChange={e=>{invalidateApiStatus();if(e.target.value==='__manual'){setConfig({...config,model:''});return;}setConfig({...config,model:e.target.value})}}><option value="__manual">Ввести ID вручную…</option>{modelCatalog.filter(id=>id===config.model||id.toLowerCase().includes(modelSearch.trim().toLowerCase())).map(id=><option key={id} value={id}>{id}</option>)}</select>:null}{(modelCatalog.length===0||!modelCatalog.includes(config.model))&&<input value={config.model} placeholder="Введите точный ID модели" onChange={e=>{invalidateApiStatus();setConfig({...config,model:e.target.value})}}/>}<button onClick={loadAvailableModels} disabled={modelListStatus.state==='loading'}>{modelListStatus.state==='loading'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Обновить</button></div><div className={`model-list-status ${modelListStatus.state}`}>{modelListStatus.message}</div><div className="field-label">API-ключ</div><div className="secret-input"><input type={showApiKey?'text':'password'} value={apiKey} placeholder="Вставьте ключ провайдера" onChange={e=>handleApiKeyChange(e.target.value)}/><button onClick={()=>setShowApiKey(!showApiKey)}>{showApiKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div><div className={`api-status-card ${apiStatus.state}`}><span className="api-status-indicator"/><span className="api-status-copy"><b>{apiStatus.state==='verified'?(apiStatus.title||'Подключение подтверждено'):apiStatus.state==='checking'?(apiStatus.title||'Проверка подключения…'):apiStatus.state==='error'?(apiStatus.title||'Ошибка подключения'):(apiStatus.title||'Подключение не проверено')}</b><small>{apiStatus.message}</small></span><button className="api-test-button" onClick={testApiConnection} disabled={apiStatus.state==='checking'}>{apiStatus.state==='checking'?<LoaderCircle className="spin" size={14}/>:<RefreshCw size={14}/>} Проверить ключ</button></div><div className="api-test-disclaimer">Проверка ключа выполняет только GET /models и не отправляет запрос на генерацию; доступ к чату проверяется первым реальным сообщением.</div><div className="security-notice"><LockKeyhole size={15}/><span><b>Ключ хранится только на устройстве</b><small>Ключ хранится незашифрованным в localStorage браузера / WebView. Не используйте общее устройство. Ключ отправляется только выбранному API, не в GitHub.</small></span></div>{activeProfileId&&<button className="delete-profile" onClick={deleteProfile}><Trash2 size={14}/> Удалить подключение и ключ</button>}</div>:<div className="modal-body">{!githubToken?<><div className="github-oauth-card"><div className="github-big"><Github size={25}/></div><div><b>Войти через GitHub</b><p>Откроется официальный GitHub. Подтвердите вход — приложение само получит список ваших репозиториев.</p></div><button className="github-login-button" onClick={startGithubLogin} disabled={authBusy||!!deviceSession}>{authBusy?<LoaderCircle className="spin" size={17}/>:<Github size={17}/>} {deviceSession?'Ожидаем подтверждения…':'Продолжить с GitHub'} <ArrowRight size={15}/></button></div>{deviceSession&&<div className="github-device-code"><span>Введите этот одноразовый код на GitHub</span><strong>{deviceSession.userCode}</strong><a href={deviceSession.verificationUri} target="_blank" rel="noreferrer" onClick={e=>{e.preventDefault();Browser.open({url:deviceSession.verificationUri})}}>Открыть страницу подтверждения <ExternalLink size={13}/></a><small>После подтверждения вернитесь сюда — вход завершится автоматически.</small></div>}{!githubClientId&&<div className="security-notice amber"><ShieldCheck size={15}/><span><b>Нужно один раз включить OAuth для приложения</b><small>Нужен GitHub OAuth App с включённым Device Flow. Пользователю не нужно копировать токены.</small></span></div>}</>:<><div className="github-connected"><div className="connected-check"><Check size={17}/></div><div><b>Вход GitHub сохранён</b><small>Доступ к репозиториям проверяется при загрузке списка.</small></div><button className="disconnect-button" onClick={disconnectGithub}>Выйти</button></div><div className="field-label">Репозиторий</div><select className="repo-select" value={connectedRepo?`${gh.owner}/${gh.repo}`:''} onChange={e=>chooseGithubRepo(e.target.value)}><option value="">Выберите репозиторий…</option>{connectedRepo&&!githubRepos.some(r=>r.full_name===`${gh.owner}/${gh.repo}`)&&<option value={`${gh.owner}/${gh.repo}`}>{gh.owner}/{gh.repo} · сохранённый</option>}{githubRepos.map(r=><option key={r.id} value={r.full_name}>{r.full_name}{r.private?' · приватный':''}</option>)}</select><div className={`repo-status ${repoStatus.state}`} role="status"><span>{repoStatus.message}</span><button onClick={()=>loadGithubRepos()} disabled={repoStatus.state==='loading'}><RefreshCw size={13} className={repoStatus.state==='loading'?'spin':''}/> Обновить список</button></div>{connectedRepo&&<div className="selected-repo-card"><div><GitBranch size={14}/><span>Ветка</span></div><b>{gh.branch}</b><button onClick={()=>{setShowSettings(false);loadRepo()}}>Открыть проект <ArrowRight size={14}/></button></div>}<div className="security-notice"><ShieldCheck size={15}/><span><b>Публикация только после проверки</b><small>Изменения коммитятся в выбранный репозиторий только после вашего подтверждения.</small></span></div></>}<details className="pat-section"><summary><KeyRound size={15}/> Подключить персональный токен (необязательно)</summary><p>Если стандартному входу не хватает прав, используйте токен с минимально необходимыми разрешениями на GitHub. Токен заменит текущий способ входа только после проверки.</p><div className="secret-input"><input type={showGithubKey?'text':'password'} value={githubPat} autoComplete="off" placeholder="Персональный токен GitHub" onChange={e=>{setGithubPat(e.target.value);setPatError('')}}/><button aria-label={showGithubKey?'Скрыть токен':'Показать токен'} onClick={()=>setShowGithubKey(!showGithubKey)}>{showGithubKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div>{patError&&<p className="pat-error" role="alert">{patError}</p>}<button className="pat-connect" onClick={connectGithubPat} disabled={patBusy}>{patBusy?'Проверяем…':'Проверить и подключить токен'}</button><small>Токен хранится незашифрованным в localStorage этого устройства. Удалите его кнопкой «Выйти».</small></details></div>}
       <div className="modal-footer"><span><ShieldCheck size={14}/> Доступы можно удалить в любой момент</span><button onClick={saveSettings}>{showGithub?'Готово':'Сохранить настройки'} <ArrowRight size={14}/></button></div></div></div>}
     {toast&&<div className="toast"><CheckCircle2 size={16}/>{toast}<button onClick={()=>setToast('')}><X size={14}/></button></div>}
     <div className="mobile-tabs"><button className={mobilePanel==='chat'?'active':''} onClick={()=>setMobilePanel('chat')}><MessageSquare size={17}/>Чат</button><button className={mobilePanel==='files'?'active':''} onClick={()=>setMobilePanel('files')}><Code2 size={17}/>Код</button><button className={mobilePanel==='preview'?'active':''} onClick={()=>setMobilePanel('preview')}><Eye size={17}/>Превью</button></div>
