@@ -1,6 +1,6 @@
 # Сборка — AI-конструктор приложений
 
-Мобильный интерфейс для разработки приложения через чат с AI и публикации проверенных изменений в GitHub. Сейчас это клиентский прототип с работающим подключением к OpenAI-совместимому Chat Completions API и GitHub REST API.
+Мобильный интерфейс для разработки приложения через чат с AI и публикации проверенных изменений в GitHub. В `branding/app-icon.png` находится оригинальная иллюстрация для иконки приложения; GitHub Actions генерирует из неё Android launcher icons и PWA icons. Сейчас это клиентский прототип с работающим подключением к OpenAI-совместимому Chat Completions API и GitHub REST API.
 
 ## Запуск
 
@@ -25,7 +25,10 @@ Debug APK собирается workflow **Build Android APK** в GitHub Actions 
 
 ```sh
 npm install
+python3 -m venv .venv-icons && source .venv-icons/bin/activate
+pip install Pillow
 npm run android:init      # один раз: создаёт android/
+npm run android:icons     # генерирует launcher icons из branding/app-icon.png
 npm run android:sync
 npm run android:open
 ```

@@ -27,6 +27,11 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Set up Java
         uses: actions/setup-java@v5
         with:
@@ -46,11 +51,13 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
-      - name: Generate Android project and sync app
+      - name: Generate Android project and branded launcher icons
         env:
           VITE_GITHUB_CLIENT_ID: ${{ vars.GITHUB_OAUTH_CLIENT_ID }}
         run: |
           npx cap add android
+          python3 -m pip install Pillow
+          npm run android:icons
           npm run android:sync
 
       - name: Assemble debug APK

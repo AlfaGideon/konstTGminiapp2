@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
     "android:init": "cap add android",
+    "android:icons": "python3 scripts/generate_android_icons.py android/app/src/main/res",
     "android:sync": "npm run build && cap sync android",
     "android:open": "cap open android"
   },

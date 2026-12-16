@@ -172,7 +172,7 @@ function App() {
     } catch (e) { setToast(e.message); } finally { setBusy(false); }
   }
   const Sidebar = () => <aside className={`sidebar ${mobileMenu ? 'mobile-open' : ''}`}>
-    <div className="side-top"><a className="wordmark" href="#"><span className="brand-mark"><Sparkles size={17}/></span> сборка<span className="brand-dot">.</span></a><button className="icon-btn mobile-close" onClick={()=>setMobileMenu(false)}><X size={18}/></button></div>
+    <div className="side-top"><a className="wordmark" href="#"><span className="brand-mark"><img src="/icons/icon-192.png" alt=""/></span> сборка<span className="brand-dot">.</span></a><button className="icon-btn mobile-close" onClick={()=>setMobileMenu(false)}><X size={18}/></button></div>
     <button className="new-chat" onClick={startNew}><Plus size={16}/> Новый чат <span className="shortcut">⌘ K</span></button>
     <div className="side-label">ПРОЕКТ</div>
     <button className="project-row" onClick={()=>setMobilePanel('files')}><span className="project-icon"><Code2 size={16}/></span><span className="project-label"><strong>Orbit</strong><small>{connectedRepo ? `${gh.owner}/${gh.repo}` : 'Локальный проект'}</small></span><ChevronDown size={15} className="muted-icon"/></button>
