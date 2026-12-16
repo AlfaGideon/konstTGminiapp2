@@ -82,6 +82,18 @@ jobs:
           npm run android:icons
           npm run android:sync
 
+      - name: Use Maven Central mirror for Android dependencies
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          roots = [Path('android'), Path('node_modules/@capacitor'), Path('node_modules/@capacitor-community')]
+          for root in roots:
+              for gradle in root.rglob('*.gradle'):
+                  text = gradle.read_text()
+                  text = text.replace('mavenCentral()', "maven { url 'https://maven-central.storage-download.googleapis.com/maven2' }; mavenCentral()")
+                  gradle.write_text(text)
+          PY
+
       - name: Configure stable APK signing key
         id: signing
         env:
