@@ -47,6 +47,8 @@ jobs:
         run: npm ci
 
       - name: Generate Android project and sync app
+        env:
+          VITE_GITHUB_CLIENT_ID: ${{ vars.GITHUB_OAUTH_CLIENT_ID }}
         run: |
           npx cap add android
           npm run android:sync

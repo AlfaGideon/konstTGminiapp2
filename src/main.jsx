@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { Browser } from '@capacitor/browser';
 import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Cloud, Code2, Command, ExternalLink, Eye, EyeOff, FileCode2, FilePlus2, GitBranch, Github, GitPullRequest, History, KeyRound, LoaderCircle, LockKeyhole, Menu, MessageSquare, MoreHorizontal, Plus, Rocket, Send, Settings2, ShieldCheck, Sparkles, TerminalSquare, Trash2, X, Zap } from 'lucide-react';
 import './style.css';
 
 const defaults = { provider: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' };
+const githubClientId = import.meta.env.VITE_GITHUB_CLIENT_ID || '';
 const initialFiles = [
   { path: 'src/App.jsx', content: `import React from 'react';\n\nexport default function App() {\n  return (\n    <main className="app-shell">\n      <header className="topbar">\n        <span className="brand">Orbit</span>\n        <nav>\n          <a href="#features">Возможности</a>\n          <a href="#about">О проекте</a>\n        </nav>\n        <button className="login">Войти</button>\n      </header>\n      <section className="hero">\n        <p className="eyebrow">ВАШИ ИДЕИ — БЕЗ ГРАНИЦ</p>\n        <h1>Создавайте<br /><span>что угодно.</span></h1>\n        <p className="subhead">От первой идеи до готового приложения. Всё начинается с простого разговора.</p>\n        <button className="primary">Начать проект <span>↗</span></button>\n      </section>\n    </main>\n  );\n}` },
   { path: 'src/styles.css', content: `:root { font-family: Inter, sans-serif; color: #f8f9fc; background: #111318; }\n* { box-sizing: border-box; }\nbody { margin: 0; }\n.app-shell { min-height: 100vh; }\n.topbar { display:flex; align-items:center; justify-content:space-between; padding:24px 8%; }\n.brand { font-weight:800; letter-spacing:-.06em; font-size:24px; }\nnav { display:flex; gap:32px; }\na { color:#a9adbb; text-decoration:none; }\n.login,.primary { border:0; border-radius:12px; padding:13px 18px; font-weight:700; }\n.login { background:#242731; color:white; }\n.hero { max-width:800px; margin:15vh auto 0; padding:24px; text-align:center; }\n.eyebrow { color:#a78bfa; letter-spacing:.16em; font-size:11px; font-weight:800; }\nh1 { font-size:clamp(56px,10vw,112px); line-height:.95; letter-spacing:-.08em; margin:28px 0; }\nh1 span { color:#9a7cff; }\n.subhead { max-width:480px; margin:0 auto 34px; color:#a9adbb; line-height:1.7; }\n.primary { background:#9a7cff; color:#15121f; padding:16px 22px; }` },
@@ -18,6 +20,9 @@ function App() {
   const [gh, setGh] = useState(() => JSON.parse(localStorage.getItem('sborka-github') || '{"owner":"","repo":"","branch":"main"}'));
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('sborka-key') || '');
   const [githubToken, setGithubToken] = useState(() => localStorage.getItem('sborka-gh-token') || '');
+  const [githubRepos, setGithubRepos] = useState([]);
+  const [deviceSession, setDeviceSession] = useState(null);
+  const [authBusy, setAuthBusy] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showReview, setShowReview] = useState(false);
   const [reviewPath, setReviewPath] = useState('');
@@ -40,6 +45,56 @@ function App() {
   const chatMessages = messages;
 
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3600); return () => clearTimeout(t); } }, [toast]);
+  useEffect(() => { if (githubToken) loadGithubRepos(githubToken).catch(e => setToast(`GitHub: ${e.message}`)); }, [githubToken]);
+  useEffect(() => {
+    if (!deviceSession) return;
+    let stopped = false, timer, interval = deviceSession.interval || 5;
+    const poll = async () => {
+      if (stopped) return;
+      if (Date.now() > deviceSession.expiresAt) { setDeviceSession(null); setToast('Код авторизации истёк. Запустите подключение ещё раз.'); return; }
+      try {
+        const body = new URLSearchParams({ client_id: githubClientId, device_code: deviceSession.deviceCode, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' });
+        const response = await fetch('https://github.com/login/oauth/access_token', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+        const data = await response.json();
+        if (data.access_token) {
+          localStorage.setItem('sborka-gh-token', data.access_token); setGithubToken(data.access_token); setDeviceSession(null); setToast('GitHub подключён');
+          Browser.close().catch(()=>{}); return;
+        }
+        if (data.error === 'access_denied') { setDeviceSession(null); setToast('Авторизация GitHub отклонена'); return; }
+        if (data.error === 'expired_token') { setDeviceSession(null); setToast('Код авторизации истёк. Попробуйте ещё раз.'); return; }
+        if (data.error === 'slow_down') interval += 5;
+      } catch { interval = Math.max(interval, 8); }
+      if (!stopped) timer = setTimeout(poll, interval * 1000);
+    };
+    timer = setTimeout(poll, interval * 1000);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [deviceSession]);
+  async function loadGithubRepos(token) {
+    const response = await fetch('https://api.github.com/user/repos?affiliation=owner,collaborator,organization_member&per_page=100&sort=pushed', { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' } });
+    if (!response.ok) throw new Error(`не удалось получить список репозиториев (${response.status})`);
+    const repos = await response.json(); setGithubRepos(repos);
+  }
+  async function startGithubLogin() {
+    if (!githubClientId) { setToast('В APK ещё не настроен GitHub OAuth Client ID'); return; }
+    setAuthBusy(true);
+    try {
+      const body = new URLSearchParams({ client_id: githubClientId, scope: 'repo' });
+      const response = await fetch('https://github.com/login/device/code', { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+      const data = await response.json();
+      if (!response.ok || !data.device_code) throw new Error(data.error_description || `GitHub OAuth ${response.status}`);
+      const session = { deviceCode: data.device_code, userCode: data.user_code, verificationUri: data.verification_uri, interval: data.interval || 5, expiresAt: Date.now() + data.expires_in * 1000 };
+      setDeviceSession(session); setToast('Откройте GitHub и подтвердите вход указанным кодом');
+      await Browser.open({ url: session.verificationUri });
+    } catch(e) { setToast(`Не удалось запустить вход через GitHub: ${e.message}`); }
+    finally { setAuthBusy(false); }
+  }
+  function disconnectGithub() { localStorage.removeItem('sborka-gh-token'); localStorage.removeItem('sborka-github'); setGithubToken(''); setGithubRepos([]); setGh({ owner: '', repo: '', branch: 'main' }); setDeviceSession(null); }
+  function chooseGithubRepo(fullName) {
+    const repo = githubRepos.find(r => r.full_name === fullName);
+    if (!repo) return;
+    const next = { owner: repo.owner.login, repo: repo.name, branch: repo.default_branch || 'main' };
+    setGh(next); localStorage.setItem('sborka-github', JSON.stringify(next)); setToast(`Выбран ${repo.full_name}`);
+  }
   function saveSettings() {
     localStorage.setItem('sborka-config', JSON.stringify(config)); localStorage.setItem('sborka-key', apiKey);
     localStorage.setItem('sborka-github', JSON.stringify(gh)); localStorage.setItem('sborka-gh-token', githubToken);
@@ -124,6 +179,7 @@ function App() {
           <div className="tree"><div className="tree-folder"><ChevronDown size={14}/><span>⌁</span><b>orbit</b></div>{files.map(f=><button key={f.path} className={`file-row ${selectedFile===f.path?'selected':''}`} onClick={()=>setSelectedFile(f.path)}>{iconFor(f.path.split('/').at(-1))}<span>{f.path.split('/').at(-1)}</span>{pending?.files?.some(x=>x.path===f.path)&&<i/>}</button>)}</div>
           <button className="add-file" onClick={()=>setToast('Попросите AI создать файл в чате')}><FilePlus2 size={15}/> Создать файл</button>
           <div className="tree-bottom"><div className="tree-status"><span className="green-dot"/> Рабочая область чистая</div><button onClick={()=>setMobilePanel('chat')}><History size={14}/> История изменений</button></div>
+          <div className="mobile-code-view"><div className="mobile-code-toolbar"><div><span>ФАЙЛ ПРОЕКТА</span><select aria-label="Выбрать файл" value={selectedFile} onChange={e=>setSelectedFile(e.target.value)}>{files.map(f=><option key={f.path} value={f.path}>{f.path}</option>)}</select></div><button onClick={()=>{setMessage(`Измени файл ${selectedFile}: `);setMobilePanel('chat')}}><Sparkles size={14}/> Изменить через AI</button></div><pre>{currentFile?.content || 'Выберите файл проекта'}</pre></div>
         </section>
         <section className="conversation-panel"><div className="chat-head"><div><span className="ai-badge"><Sparkles size={14}/></span><div><h2>AI-конструктор</h2><p>Создаём вместе, публикуете вы</p></div></div><div className="chat-head-actions"><span className="model-tag"><span className="model-dot"/>{config.model}</span><button className="icon-btn" onClick={()=>setShowSettings(true)} title="Настройки модели"><MoreHorizontal size={18}/></button></div></div>
           <div className="messages" id="messages">
@@ -146,8 +202,8 @@ function App() {
     {showReview&&pending&&<div className="modal-backdrop review-backdrop" onClick={()=>setShowReview(false)}><div className="review-modal" onClick={e=>e.stopPropagation()}><div className="review-modal-head"><div><span className="modal-icon"><ShieldCheck size={17}/></span><div><h2>Проверьте изменения</h2><p>Ничего не попадёт в GitHub, пока вы не подтвердите</p></div></div><button className="icon-btn" onClick={()=>setShowReview(false)}><X size={18}/></button></div><div className="review-file-tabs">{pending.files.map(f=><button key={f.path} className={reviewPath===f.path?'selected':''} onClick={()=>setReviewPath(f.path)}>{iconFor(f.path.split('/').at(-1))}{f.path}</button>)}</div>{(()=>{const change=pending.files.find(f=>f.path===reviewPath)||pending.files[0];const original=files.find(f=>f.path===change.path)?.content||'';return <div className="code-review"><div className="code-column"><div className="code-column-head"><span className="red-mark">−</span> ТЕКУЩАЯ ВЕРСИЯ <small>{original.split('\n').length} строк</small></div><pre>{original||'Новый файл — ещё не существует'}</pre></div><div className="code-column proposed"><div className="code-column-head"><span className="green-mark">+</span> ПРЕДЛОЖЕНО AI <small>можно редактировать</small></div><textarea spellCheck="false" value={change.content} onChange={e=>setPending(p=>({...p,files:p.files.map(f=>f.path===change.path?{...f,content:e.target.value}:f)}))}/></div></div>})()}<div className="review-modal-footer"><span><LockKeyhole size={13}/> Проверьте изменения перед публикацией</span><div><button className="reject-review" onClick={()=>{setPending(null);setShowReview(false);setToast('Предложение отклонено')}}>Отклонить</button><button className="commit-button" disabled={busy} onClick={publishChanges}><Github size={14}/>{busy?'Публикую…':'Опубликовать в GitHub'}</button></div></div></div></div>}
     {showSettings&&<div className="modal-backdrop" onClick={()=>{setShowSettings(false);setShowApi(false);setShowGithub(false)}}><div className="settings-modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="modal-icon"><Settings2 size={17}/></span><div><h2>Настройки проекта</h2><p>Подключите AI и GitHub</p></div></div><button className="icon-btn" onClick={()=>{setShowSettings(false);setShowApi(false);setShowGithub(false)}}><X size={18}/></button></div>
       <div className="settings-tabs"><button className={!showGithub?'selected':''} onClick={()=>{setShowGithub(false);setShowApi(true)}}><Bot size={15}/> AI-модель</button><button className={showGithub?'selected':''} onClick={()=>{setShowGithub(true);setShowApi(false)}}><Github size={15}/> GitHub</button></div>
-      {!showGithub?<div className="modal-body"><div className="field-label">Провайдер модели</div><select value={config.provider} onChange={e=>{const v=e.target.value;setConfig(v==='DeepSeek'?{provider:v,baseUrl:'https://api.deepseek.com',model:'deepseek-chat'}:v==='OpenAI'?{provider:v,baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini'}:{provider:v,baseUrl:'',model:''})}}><option>DeepSeek</option><option>OpenAI</option><option>OpenAI-совместимый API</option></select><div className="field-label">Адрес API</div><input value={config.baseUrl} placeholder="https://api.example.com/v1" onChange={e=>setConfig({...config,baseUrl:e.target.value})}/><div className="field-label">Название модели</div><input value={config.model} placeholder="deepseek-chat" onChange={e=>setConfig({...config,model:e.target.value})}/><div className="field-label">API-ключ</div><div className="secret-input"><input type={showApiKey?'text':'password'} value={apiKey} placeholder="Вставьте ключ провайдера" onChange={e=>setApiKey(e.target.value)}/><button onClick={()=>setShowApiKey(!showApiKey)}>{showApiKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div><div className="security-notice"><LockKeyhole size={15}/><span><b>Ключ хранится только в браузере</b><small>Он не отправляется в GitHub. На общем устройстве не сохраняйте секреты.</small></span></div></div>:<div className="modal-body"><div className="github-intro"><div className="github-big"><Github size={24}/></div><div><b>Подключение по токену</b><p>Укажите репозиторий и fine-grained token с доступом Contents: Read and write.</p></div></div><div className="field-label">Владелец репозитория</div><input value={gh.owner} placeholder="username или organization" onChange={e=>setGh({...gh,owner:e.target.value})}/><div className="field-label">Название репозитория</div><input value={gh.repo} placeholder="my-app" onChange={e=>setGh({...gh,repo:e.target.value})}/><div className="field-label">Ветка</div><input value={gh.branch} placeholder="main" onChange={e=>setGh({...gh,branch:e.target.value})}/><div className="field-label">GitHub token</div><div className="secret-input"><input type={showGithubKey?'text':'password'} value={githubToken} placeholder="github_pat_…" onChange={e=>setGithubToken(e.target.value)}/><button onClick={()=>setShowGithubKey(!showGithubKey)}>{showGithubKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div><div className="security-notice amber"><ShieldCheck size={15}/><span><b>Публикация — только по подтверждению</b><small>Токен хранится локально. Создаётся коммит в указанной ветке; для защиты используйте отдельную ветку.</small></span></div></div>}
-      <div className="modal-footer"><span><ShieldCheck size={14}/> Доступы можно удалить в любой момент</span><button onClick={saveSettings}>Сохранить настройки <ArrowRight size={14}/></button></div></div></div>}
+      {!showGithub?<div className="modal-body"><div className="field-label">Провайдер модели</div><select value={config.provider} onChange={e=>{const v=e.target.value;setConfig(v==='DeepSeek'?{provider:v,baseUrl:'https://api.deepseek.com',model:'deepseek-chat'}:v==='OpenAI'?{provider:v,baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini'}:{provider:v,baseUrl:'',model:''})}}><option>DeepSeek</option><option>OpenAI</option><option>OpenAI-совместимый API</option></select><div className="field-label">Адрес API</div><input value={config.baseUrl} placeholder="https://api.example.com/v1" onChange={e=>setConfig({...config,baseUrl:e.target.value})}/><div className="field-label">Название модели</div><input value={config.model} placeholder="deepseek-chat" onChange={e=>setConfig({...config,model:e.target.value})}/><div className="field-label">API-ключ</div><div className="secret-input"><input type={showApiKey?'text':'password'} value={apiKey} placeholder="Вставьте ключ провайдера" onChange={e=>setApiKey(e.target.value)}/><button onClick={()=>setShowApiKey(!showApiKey)}>{showApiKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div><div className="security-notice"><LockKeyhole size={15}/><span><b>Ключ хранится только в браузере</b><small>Он не отправляется в GitHub. На общем устройстве не сохраняйте секреты.</small></span></div></div>:<div className="modal-body">{!githubToken?<><div className="github-oauth-card"><div className="github-big"><Github size={25}/></div><div><b>Войти через GitHub</b><p>Откроется официальный GitHub. Подтвердите вход — приложение само получит список ваших репозиториев.</p></div><button className="github-login-button" onClick={startGithubLogin} disabled={authBusy||!!deviceSession}>{authBusy?<LoaderCircle className="spin" size={17}/>:<Github size={17}/>} {deviceSession?'Ожидаем подтверждения…':'Продолжить с GitHub'} <ArrowRight size={15}/></button></div>{deviceSession&&<div className="github-device-code"><span>Введите этот одноразовый код на GitHub</span><strong>{deviceSession.userCode}</strong><a href={deviceSession.verificationUri} target="_blank" rel="noreferrer" onClick={e=>{e.preventDefault();Browser.open({url:deviceSession.verificationUri})}}>Открыть страницу подтверждения <ExternalLink size={13}/></a><small>После подтверждения вернитесь сюда — вход завершится автоматически.</small></div>}{!githubClientId&&<div className="security-notice amber"><ShieldCheck size={15}/><span><b>Нужно один раз включить OAuth для приложения</b><small>Разработчику: создать GitHub OAuth App с Device Flow и задать Actions variable GITHUB_OAUTH_CLIENT_ID. Пользователю не нужно копировать токены.</small></span></div>}</>:<><div className="github-connected"><div className="connected-check"><Check size={17}/></div><div><b>GitHub подключён</b><small>Выберите репозиторий — адрес и ветку подставим автоматически.</small></div><button className="disconnect-button" onClick={disconnectGithub}>Выйти</button></div><div className="field-label">Репозиторий</div><select className="repo-select" value={connectedRepo?`${gh.owner}/${gh.repo}`:''} onChange={e=>chooseGithubRepo(e.target.value)}><option value="">Выберите репозиторий…</option>{githubRepos.map(r=><option key={r.id} value={r.full_name}>{r.full_name}{r.private?' · приватный':''}</option>)}</select>{githubRepos.length===0&&<p className="repo-loading">Загружаю ваши репозитории…</p>}{connectedRepo&&<div className="selected-repo-card"><div><GitBranch size={14}/><span>Ветка</span></div><b>{gh.branch}</b><button onClick={()=>{setShowSettings(false);loadRepo()}}>Открыть проект <ArrowRight size={14}/></button></div>}<div className="security-notice"><ShieldCheck size={15}/><span><b>Публикация только после проверки</b><small>Изменения коммитятся в выбранный репозиторий только после вашего подтверждения.</small></span></div></>}</div>}
+      <div className="modal-footer"><span><ShieldCheck size={14}/> Доступы можно удалить в любой момент</span><button onClick={saveSettings}>{showGithub?'Готово':'Сохранить настройки'} <ArrowRight size={14}/></button></div></div></div>}
     {toast&&<div className="toast"><CheckCircle2 size={16}/>{toast}<button onClick={()=>setToast('')}><X size={14}/></button></div>}
     <div className="mobile-tabs"><button className={mobilePanel==='chat'?'active':''} onClick={()=>setMobilePanel('chat')}><MessageSquare size={17}/>Чат</button><button className={mobilePanel==='files'?'active':''} onClick={()=>setMobilePanel('files')}><Code2 size={17}/>Код</button><button className={mobilePanel==='preview'?'active':''} onClick={()=>setMobilePanel('preview')}><Eye size={17}/>Превью</button></div>
   </div>;
