@@ -1,0 +1,179 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - arena/279a4253-konsttgminiapp2
+
+permissions:
+  contents: write
+
+env:
+  APP_VERSION: 0.1.${{ github.run_number }}
+  ANDROID_PLATFORM: 'android-35'
+  ANDROID_BUILD_TOOLS: '35.0.0'
+
+jobs:
+  build-apk:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4.0.4
+
+      - name: Install Android platform
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses
+          set -o pipefail
+          sdkmanager "platform-tools" "platforms;${ANDROID_PLATFORM}" "build-tools;${ANDROID_BUILD_TOOLS}"
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Generate versioned Android project and branded launcher icons
+        env:
+          VITE_APP_VERSION: ${{ env.APP_VERSION }}
+        run: |
+          npx cap add android
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          gradle = Path('android/app/build.gradle')
+          text = gradle.read_text()
+          text = text.replace('versionCode 1', f"versionCode {os.environ['GITHUB_RUN_NUMBER']}", 1)
+          text = text.replace('versionName "1.0"', f'versionName "{os.environ["APP_VERSION"]}"', 1)
+          gradle.write_text(text)
+          PY
+          python3 -m pip install Pillow
+          npm run android:icons
+          npm run android:sync
+
+      - name: Configure stable APK signing key
+        id: signing
+        env:
+          ANDROID_SIGNING_PASSPHRASE: ${{ secrets.ANDROID_SIGNING_PASSPHRASE }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "${ANDROID_SIGNING_PASSPHRASE:-}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "No signing passphrase configured; this run will build a debug APK only."
+            exit 0
+          fi
+          echo "::add-mask::$ANDROID_SIGNING_PASSPHRASE"
+          key_path="$GITHUB_WORKSPACE/android/app/sborka-release.jks"
+          if gh release view sborka-signing-key >/dev/null 2>&1; then
+            gh release download sborka-signing-key --pattern sborka-signing-key.enc --dir /tmp
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:ANDROID_SIGNING_PASSPHRASE -in /tmp/sborka-signing-key.enc -out "$key_path"
+            echo "first_key=false" >> "$GITHUB_OUTPUT"
+          else
+            keytool -genkeypair -noprompt -keystore "$key_path" -storetype JKS -storepass "$ANDROID_SIGNING_PASSPHRASE" -keypass "$ANDROID_SIGNING_PASSPHRASE" -alias sborka-release -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Sborka Android App,O=Sborka,C=RU" >/dev/null 2>&1
+            openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:ANDROID_SIGNING_PASSPHRASE -in "$key_path" -out /tmp/sborka-signing-key.enc
+            echo "first_key=true" >> "$GITHUB_OUTPUT"
+          fi
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          values={
+              'ANDROID_SIGNING_STORE_FILE':str(Path(os.environ['GITHUB_WORKSPACE'])/'android/app/sborka-release.jks'),
+              'ANDROID_SIGNING_STORE_PASSWORD':os.environ['ANDROID_SIGNING_PASSPHRASE'],
+              'ANDROID_SIGNING_KEY_ALIAS':'sborka-release',
+              'ANDROID_SIGNING_KEY_PASSWORD':os.environ['ANDROID_SIGNING_PASSPHRASE'],
+          }
+          with open(os.environ['GITHUB_ENV'],'a') as env_file:
+              for key,value in values.items():env_file.write(f'{key}={value}\n')
+          gradle=Path('android/app/build.gradle')
+          text=gradle.read_text()
+          signing="""    signingConfigs {
+              stableRelease {
+                  storeFile file(System.getenv('ANDROID_SIGNING_STORE_FILE'))
+                  storePassword System.getenv('ANDROID_SIGNING_STORE_PASSWORD')
+                  keyAlias System.getenv('ANDROID_SIGNING_KEY_ALIAS')
+                  keyPassword System.getenv('ANDROID_SIGNING_KEY_PASSWORD')
+              }
+          }
+          """
+          if 'signingConfigs {' not in text:
+              text=text.replace('    buildTypes {', signing+'    buildTypes {', 1)
+          text=text.replace('    buildTypes {', "    buildTypes {\n        debug { signingConfig signingConfigs.stableRelease }", 1)
+          text=text.replace('        release {', '        release {\n            signingConfig signingConfigs.stableRelease', 1)
+          gradle.write_text(text)
+          PY
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble APK
+        working-directory: android
+        env:
+          ANDROID_SIGNING_ENABLED: ${{ steps.signing.outputs.enabled }}
+        run: |
+          if [ "$ANDROID_SIGNING_ENABLED" = "true" ]; then
+            tasks="assembleDebug assembleRelease"
+          else
+            tasks="assembleDebug"
+          fi
+          set +e
+          ./gradlew --no-daemon $tasks --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            detail=$(tail -n 18 /tmp/gradle-build.log | tr '\\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')
+            echo "::error title=Gradle build details::${detail:0:3500}"
+          fi
+          exit "$status"
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sborka-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload signed release APK
+        if: steps.signing.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sborka-signed-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Persist encrypted signing identity
+        if: steps.signing.outputs.enabled == 'true' && steps.signing.outputs.first_key == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create sborka-signing-key /tmp/sborka-signing-key.enc --target "$GITHUB_SHA" --prerelease --title "Encrypted Android signing identity" --notes "Encrypted with the repository signing passphrase; required to sign future APK updates."
+
+      - name: Publish signed APK update release
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="v${APP_VERSION}"
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$apk" --clobber
+          else
+            gh release create "$tag" "$apk" --target "$GITHUB_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
+          fi

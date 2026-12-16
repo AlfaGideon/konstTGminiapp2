@@ -1,0 +1,9 @@
+node_modules/
+dist/
+android/
+.venv-icons/
+.idea/
+.DS_Store
+*.jks
+*.keystore
+.env*
