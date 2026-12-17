@@ -3,8 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { Browser } from '@capacitor/browser';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Cloud, Code2, Command, Download, ExternalLink, Eye, EyeOff, FileCode2, FilePlus2, GitBranch, Github, GitPullRequest, History, KeyRound, LoaderCircle, LockKeyhole, Menu, MessageSquare, MoreHorizontal, Plus, RefreshCw, Rocket, Send, Settings2, ShieldCheck, Sparkles, TerminalSquare, Trash2, X, Zap } from 'lucide-react';
-import { AGENT_TOOLS, BUILDER_UI_STORAGE_KEY, DEFAULT_AGENT_ACCENT, DEFAULT_BUILDER_UI, applyBuilderWidgetActions, inferBuilderUiActions, mergeFilesByPath, normalizeProjectPath, parseAgentResponse, sanitizeUiActions, summarizeUiActions, validateAgentFiles } from './agentProtocol.js';
+import { BUILDER_UI_STORAGE_KEY, DEFAULT_AGENT_ACCENT, DEFAULT_BUILDER_UI, applyBuilderWidgetActions, getAgentToolsForPrompt, inferBuilderUiActions, mergeFilesByPath, normalizeProjectPath, parseAgentResponse, sanitizeUiActions, summarizeUiActions, validateAgentFiles, isProjectChangePrompt } from './agentProtocol.js';
 import { buildLiveProjectPreview } from './livePreview.js';
+import { STARTER_PROJECT_FILES, upgradeSavedStarterProject } from './starterProject.js';
 import { BuilderWidgetSlot } from './builderWidgets.jsx';
 import './style.css';
 
@@ -46,7 +47,8 @@ function readSavedLocalFiles(fallback) {
     const saved = JSON.parse(localStorage.getItem('sborka-local-files') || 'null');
     if (!Array.isArray(saved) || !saved.length) return fallback;
     const safe = saved.filter(file => normalizeProjectPath(file?.path) === file?.path && typeof file?.content === 'string').slice(0, 100);
-    return safe.length ? safe : fallback;
+    if (!safe.length) return fallback;
+    return upgradeSavedStarterProject(safe, fallback);
   } catch { return fallback; }
 }
 function readSavedBuilderUi() {
@@ -78,17 +80,11 @@ function buildAgentSystemPrompt({ files, selectedFile, repoLabel, includeFileCon
       }).filter(Boolean).join('\n\n')
     : `Доступные файлы (их содержимое можно читать функцией read_project_file):\n${files.map(file => file.path).join('\n')}\n\nТекущий файл редактора: ${selectedFile || 'не выбран'}`;
   const truncationNote = includeFileContents && omitted ? `\n\nВ контекст не поместились полностью ${omitted} файл(а). Не изменяй усечённый файл; попроси пользователя открыть/уточнить нужный файл.` : '';
-  return `Ты — AI-агент внутри приложения-конструктора «Сборка». Рабочий проект: ${repoLabel}. В проекте загружено ${files.length} текстовых файлов.\n\nУ тебя есть инструменты клиента: list_project_files, read_project_file, propose_file_changes и update_builder_ui. Используй list/read, чтобы проверить фактические файлы проекта перед правками. Когда пользователь просит прочитать/проверить файл — действительно вызови read_project_file и затем ответь по его содержимому. Для изменения исходников вызывай propose_file_changes с полным новым содержимым файлов; не утверждай, что файл изменён до подтверждения пользователя. Никакие файлы не коммитятся и не отправляются в GitHub без явного действия пользователя.\n\nИнтерфейс самого приложения-конструктора и интерфейс сайта/приложения в проекте — разные вещи. Запросы изменить акцент, открыть вкладку или выбрать файл в «Сборке» выполняй через update_builder_ui. Действие применяется сразу только если пользователь отдельно включил разрешение управлять интерфейсом без подтверждения; иначе клиент показывает кнопки подтверждения/отклонения. Не утверждай, что действие выполнено, пока пользователь его не подтвердил. Для акцента используй theme.accent с HEX-цветом, например #4f8cff. Код проекта меняй через propose_file_changes. Поддерживаемые UI-действия: частичная тема theme.accent/theme.density/theme.fontScale; widgets (массив виджетов {id,type,slot,props}, добавление или замена по id); removeWidgets (массив id); updateWidgets (массив {id,props}, безопасное слияние props); panel=chat|files|preview; selectedFile (только путь из проекта); notification. Тема по умолчанию {accent:#4f8cff,density:normal,fontScale:1}; её состояние и виджеты сохраняются клиентом. Разрешённые слоты: composer-above и chat-messages-top. Тип timer показывает секундомер или обратный отсчёт (props.mode=stopwatch|countdown, props.durationSeconds, props.title), с кнопками старт/пауза/сброс и сохранением состояния. Допустимые безопасные отображаемые типы также text, badge, notice, callout и card; неизвестный тип может быть скрыт. Передавай только данные, не HTML/JS/обработчики. Не выполняй команды, не заявляй о доступе к ОС/произвольной файловой системе, не запрашивай и не раскрывай секреты.\n\nЕсли вызов инструментов недоступен, верни только JSON: {"message":"ответ на русском","files":[{"path":"относительный путь","content":"полный файл"}],"ui":{"theme":{"accent":"#4f8cff","density":"normal","fontScale":1},"widgets":[{"id":"deadline","type":"timer","slot":"chat-messages-top","props":{"mode":"countdown","durationSeconds":300,"title":"До запуска"}}],"removeWidgets":[],"updateWidgets":[],"panel":"files","selectedFile":"src/main.jsx","notification":"Готово"}}. Поля files и ui необязательны; если изменений нет — files: []. Не используй markdown. Не изменяй .github, workflow/CI, публикационные скрипты, бинарные файлы и пути с ..; не добавляй вредоносный код.\n\n${fileContext}${truncationNote}`;
+  return `Ты — AI-агент внутри приложения-конструктора «Сборка». Рабочий проект: ${repoLabel}. В проекте загружено ${files.length} текстовых файлов.\n\nУ тебя есть инструменты клиента: list_project_files, read_project_file, propose_file_changes и update_builder_ui. Используй list/read, чтобы проверить фактические файлы проекта перед правками. Когда пользователь просит прочитать/проверить файл — действительно вызови read_project_file и затем ответь по его содержимому. Для изменения исходников вызывай propose_file_changes с полным новым содержимым файлов; не утверждай, что файл изменён до подтверждения пользователя. Никакие файлы не коммитятся и не отправляются в GitHub без явного действия пользователя.\n\nИнтерфейс конструктора «Сборка» и интерфейс приложения в предпросмотре — разные вещи. По умолчанию просьбы поменять цвет, добавить таймер, блок или новую функцию относятся к проекту в предпросмотре: сначала проверь файлы, затем предложи полные изменения через propose_file_changes; не подменяй функцию проекта виджетом в чате конструктора. Только если пользователь явно просит изменить саму «Сборку» (её акцент, вкладку, выбранный файл или виджет чата), используй update_builder_ui. Такие безопасные действия применяются сразу только при включённом разрешении; иначе покажи подтверждение и не утверждай, что они выполнены до подтверждения. Для акцента самой «Сборки» используй theme.accent с HEX-цветом, например #4f8cff. Поддерживаемые UI-действия: частичная тема theme.accent/theme.density/theme.fontScale; widgets (массив виджетов {id,type,slot,props}, добавление или замена по id); removeWidgets (массив id); updateWidgets (массив {id,props}, безопасное слияние props); panel=chat|files|preview; selectedFile (только путь из проекта); notification. Тема по умолчанию {accent:#4f8cff,density:normal,fontScale:1}; её состояние и виджеты сохраняются клиентом. Разрешённые слоты: composer-above и chat-messages-top. Тип timer показывает секундомер или обратный отсчёт (props.mode=stopwatch|countdown, props.durationSeconds, props.title), с кнопками старт/пауза/сброс и сохранением состояния. Допустимые безопасные отображаемые типы также text, badge, notice, callout и card; неизвестный тип может быть скрыт. Передавай только данные, не HTML/JS/обработчики. Не выполняй команды, не заявляй о доступе к ОС/произвольной файловой системе, не запрашивай и не раскрывай секреты.\n\nЕсли вызов инструментов недоступен, верни только JSON: {"message":"ответ на русском","files":[{"path":"относительный путь","content":"полный файл"}],"ui":{"theme":{"accent":"#4f8cff","density":"normal","fontScale":1},"widgets":[{"id":"deadline","type":"timer","slot":"chat-messages-top","props":{"mode":"countdown","durationSeconds":300,"title":"До запуска"}}],"removeWidgets":[],"updateWidgets":[],"panel":"files","selectedFile":"src/main.jsx","notification":"Готово"}}. Поля files и ui необязательны; если изменений нет — files: []. Не используй markdown. Не изменяй .github, workflow/CI, публикационные скрипты, бинарные файлы и пути с ..; не добавляй вредоносный код.\n\n${fileContext}${truncationNote}`;
 }
 // GitHub OAuth Client IDs are public identifiers; never embed a client secret in the APK.
 const githubClientId = import.meta.env.VITE_GITHUB_CLIENT_ID || 'Ov23liAsui14sqDa1JJH';
-const initialFiles = [
-  { path: 'index.html', content: `<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orbit — идеи становятся продуктами</title><style>*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,sans-serif;color:#252333;background:radial-gradient(ellipse at 80% 25%,#e9e1ff,transparent 42%),#f8f7fc}.nav{height:68px;padding:0 7%;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e8e5ef}.logo{font-weight:800;font-size:20px}.logo span{color:#8c70df}.links{display:flex;gap:28px;color:#797786;font-size:13px}.nav button,.cta{border:0;border-radius:9px;padding:11px 16px;background:#282432;color:#fff;font-weight:700}.hero{max-width:780px;margin:15vh auto 0;padding:24px;text-align:center}.eyebrow{font-size:11px;letter-spacing:.18em;font-weight:800;color:#8669d7}.hero h1{font-size:clamp(48px,8vw,92px);line-height:.96;letter-spacing:-.07em;margin:22px 0}.hero h1 span{color:#9072e4}.hero p{max-width:500px;margin:0 auto;color:#777482;line-height:1.8}.cta{display:inline-block;margin-top:28px;background:#8a6cde;padding:15px 20px}.features{display:flex;justify-content:center;gap:14px;margin-top:48px}.features article{min-width:145px;padding:16px;border:1px solid #e4deef;border-radius:12px;background:#ffffffa8;font-size:13px;font-weight:700}.features b{display:block;margin-bottom:6px;color:#8c70df;font-size:19px}</style></head><body><header class="nav"><div class="logo">Orbit<span>.</span></div><nav class="links"><span>Возможности</span><span>О проекте</span></nav><button>Войти</button></header><main class="hero"><div class="eyebrow">ВАШИ ИДЕИ — БЕЗ ГРАНИЦ</div><h1>Создавайте<br><span>что угодно.</span></h1><p>От первой идеи до готового приложения. Всё начинается с простого разговора.</p><button class="cta">Начать проект ↗</button><section class="features"><article><b>✦</b>Просто</article><article><b>◉</b>Свободно</article><article><b>↗</b>Ваше</article></section></main></body></html>` },
-  { path: 'src/App.jsx', content: `import React from 'react';\n\nexport default function App() {\n  return (\n    <main className="app-shell">\n      <header className="topbar">\n        <span className="brand">Orbit</span>\n        <nav>\n          <a href="#features">Возможности</a>\n          <a href="#about">О проекте</a>\n        </nav>\n        <button className="login">Войти</button>\n      </header>\n      <section className="hero">\n        <p className="eyebrow">ВАШИ ИДЕИ — БЕЗ ГРАНИЦ</p>\n        <h1>Создавайте<br /><span>что угодно.</span></h1>\n        <p className="subhead">От первой идеи до готового приложения. Всё начинается с простого разговора.</p>\n        <button className="primary">Начать проект <span>↗</span></button>\n      </section>\n    </main>\n  );\n}` },
-  { path: 'src/styles.css', content: `:root { font-family: Inter, sans-serif; color: #f8f9fc; background: #111318; }\n* { box-sizing: border-box; }\nbody { margin: 0; }\n.app-shell { min-height: 100vh; }\n.topbar { display:flex; align-items:center; justify-content:space-between; padding:24px 8%; }\n.brand { font-weight:800; letter-spacing:-.06em; font-size:24px; }\nnav { display:flex; gap:32px; }\na { color:#a9adbb; text-decoration:none; }\n.login,.primary { border:0; border-radius:12px; padding:13px 18px; font-weight:700; }\n.login { background:#242731; color:white; }\n.hero { max-width:800px; margin:15vh auto 0; padding:24px; text-align:center; }\n.eyebrow { color:#a78bfa; letter-spacing:.16em; font-size:11px; font-weight:800; }\nh1 { font-size:clamp(56px,10vw,112px); line-height:.95; letter-spacing:-.08em; margin:28px 0; }\nh1 span { color:#9a7cff; }\n.subhead { max-width:480px; margin:0 auto 34px; color:#a9adbb; line-height:1.7; }\n.primary { background:#9a7cff; color:#15121f; padding:16px 22px; }` },
-  { path: 'package.json', content: `{"name":"orbit-app","version":"1.0.0","scripts":{"dev":"vite"},"dependencies":{"react":"^18.3.1"}}` },
-  { path: 'README.md', content: `# Orbit\n\nИдеи становятся продуктами.\n\n## Запуск\n\n\`\`\`sh\nnpm install\nnpm run dev\n\`\`\`` }
-];
+const initialFiles = STARTER_PROJECT_FILES;
 const starterMessages = [];
 const iconFor = (name) => name === 'App.jsx' ? <Code2 size={15}/> : name.endsWith('.css') ? <span className="css-icon">#</span> : <FileCode2 size={15}/>;
 async function postOAuthForm(url, params) {
@@ -171,9 +167,9 @@ function App() {
   const [previewAssets, setPreviewAssets] = useState([]);
   const [builderUi, setBuilderUi] = useState(readSavedBuilderUi);
   const agentAccent = builderUi.theme.accent || DEFAULT_AGENT_ACCENT;
-  const [previewHtml, setPreviewHtml] = useState(() => localStorage.getItem('sborka-local-files') ? '' : initialFiles.find(f=>f.path==='index.html')?.content || '');
-  const [previewMode, setPreviewMode] = useState(() => localStorage.getItem('sborka-local-files') ? 'building' : 'sample');
-  const [previewMessage, setPreviewMessage] = useState(() => localStorage.getItem('sborka-local-files') ? 'Подготавливаю локальный предпросмотр текущих файлов…' : 'Демонстрационная страница локального проекта');
+  const [previewHtml, setPreviewHtml] = useState('');
+  const [previewMode, setPreviewMode] = useState('building');
+  const [previewMessage, setPreviewMessage] = useState('Подготавливаю live preview текущих файлов проекта…');
   const previewBuildId = useRef(0);
   const [message, setMessage] = useState('');
   const [messages, setMessages] = useState(starterMessages);
@@ -202,9 +198,9 @@ function App() {
   }, [builderUi]);
   useEffect(() => { if (files.length && !files.some(file => file.path === selectedFile)) setSelectedFile(files[0].path); }, [files, selectedFile]);
   useEffect(() => {
-    if (localStorage.getItem('sborka-local-files')) void refreshProjectPreview(files);
+    refreshVisiblePreview();
     return () => { previewBuildId.current += 1; };
-  }, []);
+  }, [files, pending, previewAssets, gh.owner, gh.repo, gh.branch]);
   useEffect(() => { checkForUpdates(false); }, []);
   useEffect(() => { if (githubToken) loadGithubRepos(githubToken).catch(e => setToast(`GitHub: ${e.message}`)); }, [githubToken]);
   useEffect(() => {
@@ -252,8 +248,6 @@ function App() {
     setGithubToken(''); setGithubRepos([]); setGh({ owner: '', repo: '', branch: 'main' }); setDeviceSession(null);
     const localFiles = readSavedLocalFiles(initialFiles);
     setFiles(localFiles); setPreviewAssets([]); setSelectedFile(localFiles[0]?.path || ''); setPending(null); setPendingUi(null);
-    const index = localFiles.find(file => file.path.toLowerCase() === 'index.html');
-    if (index) void refreshProjectPreview(localFiles, {}, []);
     setToast('GitHub отключён; открыт локальный проект');
   }
   function chooseGithubRepo(fullName) {
@@ -409,6 +403,7 @@ function App() {
     const prompt = text.trim(); if (!prompt || busy) return;
     if (!apiKey) { setShowSettings(true); setShowApi(true); setToast('Сначала добавьте API-ключ модели'); return; }
     const explicitUiRequest = inferBuilderUiActions(prompt);
+    const projectChangeRequest = isProjectChangePrompt(prompt);
     const workingFiles = mergeFilesByPath(files, pending?.files || []);
     const previousPending = pending;
     setMessage(''); setBusy(true); setApiStatus({state:'checking',message:'Агент изучает проект и выполняет доступные действия…'});
@@ -450,6 +445,7 @@ function App() {
         return { accepted: validation.files.map(file => file.path), requiresUserReview: true, rejected: validation.rejected };
       }
       if (name === 'update_builder_ui') {
+        if (projectChangeRequest) return { error: 'Запрос относится к приложению в предпросмотре, а не к оболочке конструктора. Прочитай нужные файлы и вызови propose_file_changes.' };
         const result = requestBuilderUiActions(args, workingFiles);
         uiNeedsApproval ||= result.pending;
         uiSummaries.push(...result.summaries);
@@ -472,7 +468,7 @@ function App() {
           model: config.model,
           messages: requestMessages,
           temperature: 0.25,
-          ...(useTools ? { tools: AGENT_TOOLS, tool_choice: 'auto' } : {}),
+          ...(useTools ? { tools: getAgentToolsForPrompt(prompt), tool_choice: 'auto' } : {}),
         };
         let result;
         try {
@@ -520,11 +516,19 @@ function App() {
           }
           continue;
         }
-        answer = typeof assistantMessage.content === 'string'
+        const candidateAnswer = typeof assistantMessage.content === 'string'
           ? assistantMessage.content
           : Array.isArray(assistantMessage.content)
             ? assistantMessage.content.map(part => part?.text || '').join('\n')
             : '';
+        const candidateParsed = parseAgentResponse(candidateAnswer);
+        const candidateFiles = validateAgentFiles(candidateParsed.files).files;
+        if (useTools && projectChangeRequest && !toolProposals.length && !candidateFiles.length) {
+          useTools = false;
+          requestMessages = [{ role: 'system', content: buildAgentSystemPrompt({ files: workingFiles, selectedFile, repoLabel, includeFileContents: true }) }, ...history];
+          continue;
+        }
+        answer = candidateAnswer;
         break;
       }
 
@@ -536,11 +540,11 @@ function App() {
       rejectedProposals.push(...validation.rejected);
       const newProposals = mergeFilesByPath(toolProposals, validation.files);
       const proposals = mergeFilesByPath(previousPending?.files || [], newProposals);
-      const uiResult = parsed.ui ? requestBuilderUiActions(parsed.ui, workingFiles) : { summaries: [], pending: false };
+      const uiResult = parsed.ui && !projectChangeRequest ? requestBuilderUiActions(parsed.ui, workingFiles) : { summaries: [], pending: false };
       uiNeedsApproval ||= uiResult.pending;
       uiSummaries.push(...uiResult.summaries);
       agentActions.push(...uiResult.summaries.map(summary => uiResult.pending ? `Ожидает подтверждения: ${summary}` : summary));
-      const inferredUi = uiSummaries.length ? null : inferBuilderUiActions(prompt);
+      const inferredUi = uiSummaries.length || projectChangeRequest ? null : inferBuilderUiActions(prompt);
       if (inferredUi) {
         const inferredResult = requestBuilderUiActions(inferredUi, workingFiles);
         uiNeedsApproval ||= inferredResult.pending;
@@ -557,11 +561,16 @@ function App() {
             : readPaths.size
               ? `Проверил проект: ${[...readPaths].join(', ')}.`
               : 'Готово.';
-      const expectsFileChange = !explicitUiRequest && /(?:измени|добавь|исправь|создай|удали|перепиши|обнови|переделай|внеси правк|change|add|fix|create|edit)/i.test(prompt);
-      const missingProposalNotice = expectsFileChange && !newProposals.length && !uiSummaries.length
-        ? '\n\nИзменения не применены: модель не вернула файл для проверки, поэтому кнопка подтверждения не создана. Уточните путь файла или проверьте поддержку function calling/JSON у провайдера.'
+      const missingProposalNotice = projectChangeRequest && !newProposals.length
+        ? '\n\nИзменения не применены: API не вернул файлы проекта для предпросмотра. Проверьте поддержку function calling/JSON у провайдера и повторите запрос.'
         : '';
-      const responseText = [parsed.message || fallbackMessage, uiNeedsApproval ? '\n\nИзменение пока не применено — подтвердите или отклоните его в панели ниже.' : '', missingProposalNotice, rejectedProposals.length ? `\n\nНекоторые изменения отклонены проверкой безопасности: ${rejectedProposals.join('; ')}` : ''].join('');
+      const ignoredShellActionNotice = projectChangeRequest && parsed.ui
+        ? '\n\nAPI вернул действие для оболочки конструктора вместо кода приложения; это действие не применено.'
+        : '';
+      const fileProposalNotice = newProposals.length
+        ? '\n\nЭто черновик: файлы проекта ещё не сохранены. Проверьте статус live preview и подтвердите изменения в панели ниже.'
+        : '';
+      const responseText = [parsed.message || fallbackMessage, fileProposalNotice, uiNeedsApproval ? '\n\nИзменение интерфейса конструктора пока не применено — подтвердите или отклоните его в панели ниже.' : '', missingProposalNotice, ignoredShellActionNotice, rejectedProposals.length ? `\n\nНекоторые изменения отклонены проверкой безопасности: ${rejectedProposals.join('; ')}` : ''].join('');
       const time = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
       setApiStatus({state:'verified',message:`Последний запрос выполнен · ${finalPayload?.model || config.model}`});
       setMessages([...next, { role: 'assistant', text: responseText, time, files: newProposals.map(file => file.path), agentActions: uniqueActions }]);
@@ -574,7 +583,7 @@ function App() {
       setMessages([...next, { role: 'assistant', text: `Не удалось выполнить запрос агента: ${e.message}. Проверьте ключ, адрес API и подключение.`, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }), error: true }]);
     } finally { setBusy(false); }
   }
-  async function refreshProjectPreview(projectFiles, repoConfig = {}, projectAssets = previewAssets) {
+  async function refreshProjectPreview(projectFiles, repoConfig = {}, projectAssets = previewAssets, draft = false) {
     const buildId = ++previewBuildId.current;
     setPreviewHtml('');
     const rootIndex = projectFiles.find(file => file.path.toLowerCase() === 'index.html');
@@ -587,13 +596,13 @@ function App() {
     const hasModuleEntry = indexDocument.querySelector('script[type="module"]');
     if (hasModuleEntry) {
       setPreviewMode('building');
-      setPreviewMessage('Собираю React/Vite-модули из текущих файлов проекта…');
+      setPreviewMessage(draft ? 'Собираю черновой React/Vite preview — изменения ещё не сохранены…' : 'Собираю React/Vite preview из текущих файлов проекта…');
       try {
         const built = await buildLiveProjectPreview(rootIndex.content, projectFiles, { version: appVersion, assets: projectAssets });
         if (buildId !== previewBuildId.current) return;
         setPreviewHtml(built.html);
         setPreviewMode('live');
-        setPreviewMessage(`Live preview из локальных файлов · ${built.entry}`);
+        setPreviewMessage(`${draft ? 'Черновой live preview · не сохранено' : 'Live preview из локальных файлов'} · ${built.entry}`);
       } catch (error) {
         if (buildId !== previewBuildId.current) return;
         setPreviewMode('error');
@@ -607,7 +616,7 @@ function App() {
       if (result.ok) {
         setPreviewHtml(result.html);
         setPreviewMode('static');
-        setPreviewMessage('Локальный предпросмотр index.html из текущих файлов');
+        setPreviewMessage(draft ? 'Черновой предпросмотр HTML · изменения ещё не сохранены' : 'Предпросмотр HTML из текущих файлов');
       } else {
         setPreviewMode('error');
         setPreviewMessage(result.reason);
@@ -617,6 +626,12 @@ function App() {
       setPreviewMode('error');
       setPreviewMessage(`Не удалось подготовить предпросмотр: ${String(error?.message || error).slice(0, 280)}`);
     }
+  }
+  function refreshVisiblePreview() {
+    const draft = Boolean(pending?.files?.length);
+    const previewFiles = draft ? mergeFilesByPath(files, pending.files) : files;
+    const repoConfig = connectedRepo ? { owner: gh.owner, repo: gh.repo, branch: gh.branch || 'main' } : {};
+    void refreshProjectPreview(previewFiles, repoConfig, previewAssets, draft);
   }
   async function loadRepo(repoConfig=gh, openFiles=true) {
     if (!githubToken || !repoConfig.owner || !repoConfig.repo) { setShowSettings(true); setShowGithub(true); return; }
@@ -661,7 +676,6 @@ function App() {
       }
       if (!projectFiles.length) throw new Error('Не удалось загрузить текстовые файлы репозитория');
       setFiles(projectFiles); setPreviewAssets(projectAssets); setSelectedFile(projectFiles[0].path);
-      void refreshProjectPreview(projectFiles, repoConfig, projectAssets);
       setToast(`Загружено ${projectFiles.length} файлов проекта`); if (openFiles) setMobilePanel('files');
     } catch (e) { setPreviewMode('error'); setPreviewMessage(`Не удалось загрузить выбранный репозиторий: ${e.message}. Проверьте доступ и попробуйте ещё раз.`); setToast(`GitHub: ${e.message}`); } finally { setBusy(false); }
   }
@@ -674,7 +688,6 @@ function App() {
     setPending(null); setShowReview(false);
     let persisted = true;
     try { localStorage.setItem('sborka-local-files', JSON.stringify(nextFiles)); } catch { persisted = false; }
-    void refreshProjectPreview(nextFiles);
     setToast(persisted ? `Сохранено локально: ${changes.length} файл(а); предпросмотр обновляется` : 'Изменения применены до закрытия приложения, но память устройства заполнена — локально сохранить их не удалось.');
   }
   async function publishChanges() {
@@ -707,7 +720,6 @@ function App() {
       if (refRes.status < 200 || refRes.status >= 300) throw new Error(`Коммит создан, но ветка не обновлена (${refRes.status})`);
       const publishedFiles = mergeFilesByPath(files, pending.files);
       setFiles(publishedFiles);
-      void refreshProjectPreview(publishedFiles, { owner: gh.owner, repo: gh.repo, branch: gh.branch || 'main' });
       setPending(null); setShowReview(false); setToast('Изменения опубликованы в GitHub; предпросмотр обновляется');
     } catch (e) { setToast(e.message); } finally { setBusy(false); }
   }
@@ -737,15 +749,15 @@ function App() {
           <div className="messages" id="messages">
             <BuilderWidgetSlot widgets={builderUi.widgets} slot="chat-messages-top"/>
             {chatMessages.length===0 && <div className="welcome"><div className="welcome-orbit"><span/><Sparkles size={19}/></div><span className="eyebrow">ВАША ИДЕЯ. ВАШ КОД.</span><h1>Что будем<br/><em>создавать?</em></h1><p>Попросите прочитать файл проекта, подготовить код на проверку или изменить акцент и открыть нужную вкладку приложения.</p><div className="suggestions"><button onClick={()=>sendMessage('Добавь на главную страницу блок с тремя преимуществами продукта')}><Sparkles size={14}/> Добавить блок возможностей <ArrowRight size={13}/></button><button onClick={()=>sendMessage('Сделай дизайн страницы современным и адаптивным для телефона')}><Zap size={14}/> Улучшить мобильную версию <ArrowRight size={13}/></button></div><div className="trust-note"><LockKeyhole size={13}/> Изменения не попадут в GitHub без вашего подтверждения</div></div>}
-            {chatMessages.map((m,i)=><div className={`message ${m.role} ${m.error?'error':''}`} key={i}><div className="message-icon">{m.role==='assistant'?<Sparkles size={14}/>:<span>С</span>}</div><div className="message-content"><div className="message-meta"><b>{m.role==='assistant'?'Сборка AI':'Вы'}</b><span>{m.time}</span></div><p>{m.text}</p>{m.files?.length>0&&<div className="changed-card"><div className="changed-title"><span><FileCode2 size={14}/> Изменения готовы</span><small>{m.files.length} файла</small></div>{m.files.map(f=><button key={f} className="changed-file" onClick={()=>{setSelectedFile(f);setMobilePanel('files')}}>{iconFor(f.split('/').at(-1))}<span>{f}</span><span className="diff-count">+{pending?.files?.find(x=>x.path===f)?.content?.split('\n').length || 12}</span></button>)}<div className="review-hint"><ShieldCheck size={13}/> Проверьте код перед публикацией</div></div>}{m.agentActions?.length>0&&<div className="agent-action-log"><b><Check size={12}/> Действия агента</b>{m.agentActions.slice(0,4).map((action,index)=><span key={`${index}-${action}`}>{action}</span>)}</div>}{m.error&&<button className="retry-button" onClick={()=>sendMessage('Повтори последнее действие')}>Повторить</button>}</div></div>)}
+            {chatMessages.map((m,i)=><div className={`message ${m.role} ${m.error?'error':''}`} key={i}><div className="message-icon">{m.role==='assistant'?<Sparkles size={14}/>:<span>С</span>}</div><div className="message-content"><div className="message-meta"><b>{m.role==='assistant'?'Сборка AI':'Вы'}</b><span>{m.time}</span></div><p>{m.text}</p>{m.files?.length>0&&<div className="changed-card"><div className="changed-title"><span><FileCode2 size={14}/> Изменения готовы</span><small>{m.files.length} файла</small></div>{m.files.map(f=><button key={f} className="changed-file" onClick={()=>{setSelectedFile(f);setMobilePanel('files')}}>{iconFor(f.split('/').at(-1))}<span>{f}</span><span className="diff-count">+{pending?.files?.find(x=>x.path===f)?.content?.split('\n').length || 12}</span></button>)}<div className="review-hint"><ShieldCheck size={13}/> Черновик не сохранён; предпросмотр обновляется автоматически</div><button className="draft-preview-button" onClick={()=>{refreshVisiblePreview();setMobilePanel('preview')}}><Eye size={13}/> Показать предпросмотр</button></div>}{m.agentActions?.length>0&&<div className="agent-action-log"><b><Check size={12}/> Действия агента</b>{m.agentActions.slice(0,4).map((action,index)=><span key={`${index}-${action}`}>{action}</span>)}</div>}{m.error&&<button className="retry-button" onClick={()=>sendMessage('Повтори последнее действие')}>Повторить</button>}</div></div>)}
             {busy&&<div className="message assistant"><div className="message-icon"><Sparkles size={14}/></div><div className="thinking"><span className="thinking-dots"><i/><i/><i/></span><span>Анализирую проект и готовлю решение…</span></div></div>}
             <div className="bottom-anchor"/>
           </div>
           <div className="composer-wrap"><BuilderWidgetSlot widgets={builderUi.widgets} slot="composer-above"/><div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder="Опишите, что хотите изменить…" rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast('Вводите запрос обычным языком — AI подготовит код')}><Plus size={16}/></button><span className="safe-label"><LockKeyhole size={12}/> Безопасный режим</span></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">AI может ошибаться. Проверяйте предлагаемый код перед публикацией.</div></div>
         </section>
-        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools"><button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={()=>connectedRepo?loadRepo():refreshProjectPreview(files)} title="Пересобрать предпросмотр текущих файлов"><RefreshCw size={15}/></button></div></div>
+        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools"><button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={refreshVisiblePreview} title="Пересобрать предпросмотр текущих файлов"><RefreshCw size={15}/></button></div></div>
           <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/>{previewMode==='live'?`Локальный bundle · ${connectedRepo?`${gh.owner}/${gh.repo}`:'проект'}`:previewMode==='building'?'Сборка локального предпросмотра…':connectedRepo?`${gh.owner}/${gh.repo} · текущие файлы`:'Локальный проект · текущие файлы'}</div><MoreHorizontal size={15}/></div><div className={`browser-content ${previewHtml?'has-preview':'empty-preview'}`}>{previewHtml?<iframe className="live-preview-frame" srcDoc={previewHtml} title="Live preview из текущих файлов проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:<div className="preview-empty"><div className="preview-empty-icon">{previewMode==='building'?<LoaderCircle className="spin" size={20}/>:<Code2 size={20}/>}</div><h3>{previewMode==='building'?'Собираю live preview…':previewMode==='error'?'Не удалось подготовить предпросмотр':previewMode==='missing'?'Нет index.html':'Предпросмотр пока недоступен'}</h3><p>{previewMessage}</p>{connectedRepo&&previewMode!=='loading'&&<button onClick={loadRepo}><Cloud size={14}/> Проверить репозиторий</button>}</div>}</div></div>
-          <div className="preview-foot"><span><span className={['missing','error'].includes(previewMode)?'amber-dot':'green-dot'}/>{previewMode==='live'?'Live preview · React/Vite':previewMode==='static'?'Live preview · HTML':previewMode==='sample'?'Пример проекта':previewMode==='building'||previewMode==='loading'?'Сборка…':previewMode==='missing'?'Нет index.html':previewMode==='error'?'Ошибка предпросмотра':'Live preview'}</span><button onClick={()=>connectedRepo&&setMobilePanel('files')}><GitBranch size={13}/> {gh.branch || 'main'}</button></div>
+          <div className="preview-foot"><span><span className={['missing','error'].includes(previewMode)?'amber-dot':'green-dot'}/>{pending?.files?.length?'Черновик · ':''}{previewMode==='live'?'Live preview · React/Vite':previewMode==='static'?'Live preview · HTML':previewMode==='sample'?'Пример проекта':previewMode==='building'||previewMode==='loading'?'Сборка…':previewMode==='missing'?'Нет index.html':previewMode==='error'?'Ошибка предпросмотра':'Live preview'}</span><button onClick={()=>connectedRepo&&setMobilePanel('files')}><GitBranch size={13}/> {gh.branch || 'main'}</button></div>
           <div className="activity-card"><div className="activity-title"><span><Activity size={14}/> Активность</span><button onClick={()=>setToast('Последние изменения проекта появятся здесь')}><MoreHorizontal size={17}/></button></div><div className="activity-empty"><div className="activity-symbol"><GitPullRequest size={16}/></div><p>Здесь появятся ваши изменения</p><small>Каждый одобренный коммит будет в истории</small></div></div>
           <div className="publish-card"><div className="publish-card-top"><span className="publish-icon"><Github size={15}/></span><span><b>Ваш код. Ваш репозиторий.</b><small>AI не публикует без вашего согласия</small></span></div><button className="publish-card-button" onClick={()=>connectedRepo ? loadRepo() : (setShowSettings(true), setShowGithub(true))}>{connectedRepo?'Синхронизировать проект':'Подключить GitHub'} <ArrowRight size={14}/></button></div>
         </section>

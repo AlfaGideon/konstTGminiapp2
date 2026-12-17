@@ -220,3 +220,5 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 :root[data-density="compact"] .timer-widget{padding:8px 10px;gap:6px 12px}
 :root[data-density="comfortable"] .timer-widget{padding:15px 16px;gap:12px 20px}
 @media(max-width:650px){.builder-widget-slot{margin-bottom:9px}.timer-widget{grid-template-columns:minmax(0,1fr) auto;padding:9px}.timer-widget-readout{min-width:60px;font-size:1.5em}.timer-widget-controls button{height:26px;padding:0 7px}}
+.draft-preview-button{height:30px;width:calc(100% - 20px);margin:0 10px 8px;display:flex;align-items:center;justify-content:center;gap:6px;border:1px solid color-mix(in srgb,var(--agent-accent) 42%,#34313d);border-radius:7px;background:color-mix(in srgb,var(--agent-accent) 12%,#1b1b22);color:var(--agent-accent);font-size:9px;font-weight:600}
+.draft-preview-button:hover{background:color-mix(in srgb,var(--agent-accent) 20%,#1b1b22)}

@@ -32,6 +32,10 @@ function safeWidgetId(value) {
   return typeof value === 'string' && /^[\w-]{1,64}$/.test(value) ? value : null;
 }
 
+function explicitlyTargetsBuilderShell(text) {
+  return /(?:сам(?:у|ой|ого|ом)?\s+сборк[а-я]*|интерфейс.{0,40}(?:сборк[а-я]*|конструктор[а-я]*)|(?:акцент|цвет|тему?|вкладк[а-я]*|панел[а-я]*|чат|виджет[а-я]*|файл).{0,40}(?:сборк[а-я]*|конструктор[а-я]*)|(?:сборк[а-я]*|конструктор[а-я]*).{0,40}(?:интерфейс|акцент|цвет|тем[а-я]*|вкладк[а-я]*|панел[а-я]*|чат|виджет[а-я]*|файл)|оболочк[а-я]*|\b(?:builder|app shell)\b)/i.test(text);
+}
+
 function sanitizeWidgetValue(value, depth = 0) {
   if (depth > 5) return undefined;
   if (value === null || typeof value === 'boolean') return value;
@@ -84,7 +88,7 @@ export function inferBuilderUiActions(prompt) {
     return explicitHex ? { theme: { accent: explicitHex } } : null;
   }
 
-  const builderTarget = /(?:интерфейс.{0,40}(?:сборк|приложен|конструктор)|(?:самого|самой)\s+приложени|(?:цвет|акцент).{0,18}приложени[яе]|приложени[яе].{0,28}(?:акцент|цвет|интерфейс)|оболочк[а-я]*|(?:в|для)\s+сборк[еуы]|\b(?:builder|app shell)\b)/i.test(text);
+  const builderTarget = explicitlyTargetsBuilderShell(text);
   const projectTarget = /(?:сайт|лендинг|страниц[а-я]*\s+проекта|в\s+проекте|файл|кнопк[а-я]*\s+проекта|компонент)/i.test(text);
   const colorIntent = /(?:акцент|цвет)/i.test(text);
   if (!builderTarget || projectTarget || !colorIntent) return null;
@@ -105,6 +109,14 @@ export function inferBuilderUiActions(prompt) {
   ];
   const selected = colors.find(([pattern]) => pattern.test(text));
   return selected ? { theme: { accent: selected[1] } } : null;
+}
+
+/** Distinguish edits to the generated project from explicit requests to change the builder shell. */
+export function isProjectChangePrompt(prompt) {
+  if (typeof prompt !== 'string') return false;
+  const text = prompt.toLowerCase();
+  const changeIntent = /(?:измени|изменить|поменяй|поменять|добавь|добавить|создай|создать|исправь|исправить|обнови|обновить|перекрась|перекрасить|сделай|сделать|удали|удалить|убери|убрать|перепиши|переписать|переделай|переделать|улучши|улучшить|доработай|доработать|оптимизируй|оптимизировать|адаптируй|адаптировать|оформи|оформить|замени|заменить|перемести|переместить|redesign|improve|make|change|add|create|fix|update|remove|edit|build)/i.test(text);
+  return changeIntent && !explicitlyTargetsBuilderShell(text);
 }
 
 /** Validate full-file proposals before they can enter the review/publish flow. */
@@ -370,3 +382,10 @@ export const AGENT_TOOLS = [
     },
   },
 ];
+
+/** Do not expose shell-only operations to the model during project edits. */
+export function getAgentToolsForPrompt(prompt) {
+  return isProjectChangePrompt(prompt)
+    ? AGENT_TOOLS.filter(tool => tool.function.name !== 'update_builder_ui')
+    : AGENT_TOOLS;
+}

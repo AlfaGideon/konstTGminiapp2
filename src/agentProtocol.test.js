@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AGENT_TOOLS,
   BUILDER_UI_STORAGE_KEY,
   DEFAULT_BUILDER_UI,
   applyBuilderWidgetActions,
   normalizeProjectPath,
+  getAgentToolsForPrompt,
   inferBuilderUiActions,
+  isProjectChangePrompt,
   validateAgentFiles,
   mergeFilesByPath,
   parseAgentResponse,
@@ -59,8 +62,26 @@ test('agent response parser supports JSON, fenced JSON, and regular text', () =>
 
 test('explicit builder color requests have a safe local fallback without changing project styles', () => {
   assert.deepEqual(inferBuilderUiActions('Поменяй акцент интерфейса Сборки на #4f8cff'), { theme: { accent: '#4f8cff' } });
-  assert.deepEqual(inferBuilderUiActions('Сделай цвет интерфейса приложения синим'), { theme: { accent: '#4f8cff' } });
+  assert.deepEqual(inferBuilderUiActions('Сделай цвет интерфейса самой Сборки синим'), { theme: { accent: '#4f8cff' } });
+  assert.equal(inferBuilderUiActions('Сделай цвет интерфейса приложения синим'), null);
   assert.equal(inferBuilderUiActions('Поменяй цвет сайта проекта на #4f8cff'), null);
+});
+
+test('project-edit intent defaults to the preview app, not the builder shell', () => {
+  assert.equal(isProjectChangePrompt('Поменяй цвет интерфейса приложения и добавь таймер'), true);
+  assert.equal(isProjectChangePrompt('Добавь таймер в приложение'), true);
+  assert.equal(isProjectChangePrompt('Добавь таймер в приложение-конструктор'), true);
+  assert.equal(isProjectChangePrompt('Улучши мобильную версию проекта'), true);
+  assert.equal(isProjectChangePrompt('Improve the project mobile layout'), true);
+  assert.equal(isProjectChangePrompt('Измени цвет интерфейса самой Сборки'), false);
+  assert.equal(isProjectChangePrompt('Поменяй акцент в самой Сборке'), false);
+  assert.equal(isProjectChangePrompt('Измени цвет интерфейса конструктора'), false);
+  assert.equal(isProjectChangePrompt('Покажи вкладку проекта'), false);
+
+  const projectTools = getAgentToolsForPrompt('Добавь таймер в приложение');
+  assert.ok(projectTools.some(tool => tool.function.name === 'propose_file_changes'));
+  assert.ok(!projectTools.some(tool => tool.function.name === 'update_builder_ui'));
+  assert.equal(getAgentToolsForPrompt('Поменяй акцент самой Сборки'), AGENT_TOOLS);
 });
 
 test('UI bridge only allows safe accent, known panel, and existing file actions', () => {
