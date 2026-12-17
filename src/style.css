@@ -222,3 +222,23 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 @media(max-width:650px){.builder-widget-slot{margin-bottom:9px}.timer-widget{grid-template-columns:minmax(0,1fr) auto;padding:9px}.timer-widget-readout{min-width:60px;font-size:1.5em}.timer-widget-controls button{height:26px;padding:0 7px}}
 .draft-preview-button{height:30px;width:calc(100% - 20px);margin:0 10px 8px;display:flex;align-items:center;justify-content:center;gap:6px;border:1px solid color-mix(in srgb,var(--agent-accent) 42%,#34313d);border-radius:7px;background:color-mix(in srgb,var(--agent-accent) 12%,#1b1b22);color:var(--agent-accent);font-size:9px;font-weight:600}
 .draft-preview-button:hover{background:color-mix(in srgb,var(--agent-accent) 20%,#1b1b22)}
+
+/* Keep the composer visible and confine transcript scrolling to the message list. */
+.conversation-panel{min-height:0;overflow:hidden}
+.messages{flex:1 1 0%;min-height:0;overflow-x:hidden;overflow-y:auto;overscroll-behavior-y:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y}
+.composer-wrap{flex:0 0 auto}
+
+/* Provide a 100vh fallback for older Android WebViews that do not support dvh. */
+@media(max-width:900px){
+  .app-frame{height:100vh;height:100dvh;min-height:0}
+  .workspace{height:calc(100vh - 51px);height:calc(100dvh - 51px);min-height:0}
+}
+
+/* On compact phones put the bottom tabs in the layout instead of over the composer. */
+@media(max-width:650px){
+  .app-frame{flex-direction:column;height:100vh;height:100dvh;min-height:0}
+  .workspace{width:100%;height:auto;flex:1 1 0;min-width:0;min-height:0}
+  .mobile-tabs{position:relative;left:auto;right:auto;bottom:auto;width:100%;height:calc(51px + env(safe-area-inset-bottom,0px));flex:0 0 calc(51px + env(safe-area-inset-bottom,0px));padding-bottom:env(safe-area-inset-bottom,0px)}
+  .mobile-tabs button{height:51px;min-width:0;flex:1 1 0}
+  .main-grid{min-height:0}
+}
