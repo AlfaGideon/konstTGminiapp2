@@ -1,13 +1,15 @@
+import { parse, Allow } from 'partial-json';
 // OpenAI-compatible SSE reader: chunks can split at any byte, newline or JSON token.
 export function createSSEParser(onEvent) {
-  let buffer = '', data = [];
+  let buffer = '', data = [], eventSize=0;
   function line(value) {
-    if (value === '') { if (data.length) onEvent(data.join('\n')); data = []; return; }
-    if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''));
+    if (value === '') { if (data.length) onEvent(data.join('\n')); data = []; eventSize=0; return; }
+    if (value.startsWith('data:')) {eventSize+=value.length;if(eventSize>5000000)throw new Error('Событие потока слишком велико');data.push(value.slice(5).replace(/^ /, ''));}
   }
   return {
     push(chunk) {
       buffer += chunk;
+      if(buffer.length>5000000)throw new Error('Строка потока слишком велика');
       let index;
       while ((index = buffer.indexOf('\n')) !== -1) {
         const value = buffer.slice(0,index).replace(/\r$/, ''); buffer = buffer.slice(index+1); line(value);
@@ -23,7 +25,10 @@ export function previewAnswer(raw) {
   if (!source || '`'.repeat(Math.min(source.length,3)) === source) return '';
   if (!source.startsWith('{')) return source.startsWith('```') ? '' : source;
   const match = /^\{\s*"message"\s*:\s*"/.exec(source);
-  if (!match) return '';
+  if (!match) {
+    if(source.length>60000)return '';
+    try {const value=parse(source,Allow.STR|Allow.OBJ|Allow.ARR);return typeof value?.message==='string'?value.message:'';} catch {return '';}
+  }
   let output = '';
   for (let i=match[0].length; i<source.length; i++) {
     const ch=source[i];
@@ -71,23 +76,29 @@ export function createStreamCollector(onUpdate) {
   };
 }
 
-export async function requestModelStream({url, key, body, isNative, nativePlugin, fetchImpl=fetch, onUpdate}) {
+export async function requestModelStream({url, key, body, isNative, nativePlugin, fetchImpl=fetch, onUpdate, signal}) {
   const collector=createStreamCollector(onUpdate);
+  const abortError=()=>new DOMException('Запрос остановлен', 'AbortError');
+  if(signal?.aborted)throw abortError();
   if (isNative) {
     const id=globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
-    let listener, streamError;
+    let listener, streamError, onAbort;
     try {
       listener=await nativePlugin.addListener('chunk',event=>{
-        if(event.id!==id || streamError)return;
+        if(event.id!==id || streamError || signal?.aborted)return;
         try{collector.push(event.chunk);}catch(error){streamError=error;}
       });
-      const result=await nativePlugin.start({url,key,id,body});
+      if(signal?.aborted)throw abortError();
+      const cancelled=new Promise((_,reject)=>{onAbort=()=>{Promise.resolve().then(()=>nativePlugin.cancel({id})).catch(()=>{});reject(abortError());};signal?.addEventListener('abort',onAbort,{once:true});});
+      const started=nativePlugin.start({url,key,id,body});
+      const result=await Promise.race([started,cancelled]);
+      if(signal?.aborted)throw abortError();
       if(streamError)throw streamError;
       if(result.type==='json')return collector.completeJson(JSON.parse(result.data));
       return collector.finish();
-    } finally {if(listener)await listener.remove();}
+    } finally {if(onAbort)signal?.removeEventListener('abort',onAbort);if(listener)await listener.remove();}
   }
-  const response=await fetchImpl(url,{method:'POST',headers:{'Content-Type':'application/json',Accept:'text/event-stream, application/json',Authorization:`Bearer ${key}`},body:JSON.stringify(body)});
+  const response=await fetchImpl(url,{method:'POST',headers:{'Content-Type':'application/json',Accept:'text/event-stream, application/json',Authorization:`Bearer ${key}`},body:JSON.stringify(body),signal});
   if(!response.ok){const error=new Error(`HTTP ${response.status}`);error.status=response.status;throw error;}
   const type=response.headers.get('content-type')||'';
   if(!type.includes('text/event-stream')) {

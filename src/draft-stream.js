@@ -6,6 +6,7 @@ export function parseDraft(raw) {
   try {
     const value=parse(raw.replace(/^\s*```(?:json)?\s*/i,''),Allow.STR|Allow.OBJ|Allow.ARR);
     const files=Array.isArray(value?.files)?value.files.filter(f=>f&&isContextFile(f.path)&&typeof f.content==='string'&&f.content.length<=500_000).slice(0,8).map(({path,content})=>({path,content})):[];
-    return {files,ui:value?.ui&&typeof value.ui==='object'&&!Array.isArray(value.ui)?value.ui:null};
+    const patches=Array.isArray(value?.patches)?value.patches.filter(p=>p&&isContextFile(p.path)&&typeof p.newText==='string'&&p.newText.length<=10000).slice(0,8).map(({path,newText})=>({path,newText})):[];
+    return {files,patches,ui:value?.ui&&typeof value.ui==='object'&&!Array.isArray(value.ui)?value.ui:null};
   } catch {return {files:[],ui:null};}
 }

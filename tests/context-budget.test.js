@@ -21,3 +21,4 @@ test('bounds chat history and ignores previous error content',()=>{
  assert.equal(history.at(-1).content,'new request');assert.ok(history.every(m=>!m.content.includes('z'.repeat(2000))));
 });
 test('rejects generated Android files, binaries and common secret names',()=>{for(const p of ['android/app/a.java','src/a.png','secret.json','credentials.json','src/../ok.js','src//ok.js','src\\a.js'])assert.equal(isContextFile(p),false,p);assert.equal(isContextFile('src/app.js'),true);});
+test('file index prioritizes the prompt and excludes secret paths',async()=>{const {prepareFileIndex}=await import('../src/context-budget.js');const index=prepareFileIndex(['.env','src/z.js','package-lock.json','src/main.jsx'],{'src/main.jsx':123},[{path:'src/z.js',content:''}],'Нужен src/main.jsx');assert.match(index,/^src\/main.jsx \(123 байт\)/);assert.match(index,/src\/z.js \[загружен\]/);assert.doesNotMatch(index,/\.env|lock/);});

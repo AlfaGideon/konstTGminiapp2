@@ -40,3 +40,7 @@ export function prepareHistory(messages, prompt) {
   }
   return [...history,{role:'user',content:prompt}];
 }
+export function prepareFileIndex(paths,sizes,loaded,prompt){
+  const words=[...new Set((prompt.toLowerCase().match(/[a-zа-яё0-9_.\/-]{4,}/giu)||[]))].slice(0,30), have=new Set(loaded.map(f=>f.path));
+  return [...new Set(paths.filter(isContextFile))].map(path=>({path,score:words.reduce((n,w)=>n+(path.toLowerCase().includes(w)||w.includes(path.toLowerCase())?1:0),0)})).sort((a,b)=>b.score-a.score||a.path.localeCompare(b.path)).slice(0,100).map(({path})=>`${path}${Number.isFinite(sizes?.[path])?` (${sizes[path]} байт)`:''}${have.has(path)?' [загружен]':''}`).join('\n').slice(0,5000);
+}
