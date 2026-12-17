@@ -175,7 +175,9 @@ jobs:
           ./gradlew --no-daemon $tasks --stacktrace --console=plain 2>&1 | tee /tmp/gradle-build.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            detail=$(tail -n 18 /tmp/gradle-build.log | tr '\\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')
+            diagnosis=$(grep -E -A 6 -B 1 '^(FAILURE:|\* What went wrong:|Execution failed for task|> Task .*FAILED|Could not )' /tmp/gradle-build.log || true)
+            if [ -z "$diagnosis" ]; then diagnosis=$(tail -n 18 /tmp/gradle-build.log); fi
+            detail=$(printf '%s\n' "$diagnosis" | tail -n 30 | tr '\n' ' ' | sed 's/%/%25/g; s/::/%3A%3A/g')
             echo "::error title=Gradle build details::${detail:0:3500}"
           fi
           exit "$status"
