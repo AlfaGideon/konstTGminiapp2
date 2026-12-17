@@ -327,8 +327,8 @@ jobs:
           legacy_manifest="existing-apk/latest.json"
           cp "$apk" "$legacy_apk"
           cat > "$legacy_manifest" <<EOF
-{"version":"$APP_VERSION","apkUrl":"https://github.com/$GITHUB_REPOSITORY/releases/download/latest/app-latest.apk"}
-EOF
+          {"version":"$APP_VERSION","apkUrl":"https://github.com/$GITHUB_REPOSITORY/releases/download/latest/app-latest.apk"}
+          EOF
           if gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload latest "$legacy_apk" "$legacy_manifest" --clobber --repo "$GITHUB_REPOSITORY"
           else
