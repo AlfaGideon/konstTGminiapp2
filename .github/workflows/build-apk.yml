@@ -5,12 +5,19 @@ on:
   push:
     branches:
       - main
+      - arena/f40baf1b-konsttgminiapp2
       - arena/279a4253-konsttgminiapp2
       - arena/19bf8cf7-konsttgminiapp2
       - arena/26c8c059-konsttgminiapp2
 
 permissions:
   contents: write
+
+# Serializes builds that use this workflow revision; older branch workflows must
+# also be retired or updated before this can protect against every publisher.
+concurrency:
+  group: sborka-android-release
+  cancel-in-progress: false
 
 env:
   APP_VERSION: 0.1.${{ github.run_number }}
@@ -54,6 +61,9 @@ jobs:
 
       - name: Install JavaScript dependencies
         run: npm ci
+
+      - name: Run regression tests
+        run: node --test tests/*.test.js
 
       - name: Generate versioned Android project and branded launcher icons
         env:
@@ -186,17 +196,32 @@ jobs:
           gh release create sborka-signing-key /tmp/sborka-signing-key.enc --target "$GITHUB_SHA" --prerelease --title "Encrypted Android signing identity" --notes "Encrypted with the repository signing passphrase; required to sign future APK updates."
 
       - name: Publish signed APK update release
-        if: steps.signing.outputs.enabled == 'true'
+        if: steps.signing.outputs.enabled == 'true' && (github.ref_name == 'main' || github.ref_name == 'arena/f40baf1b-konsttgminiapp2')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           tag="v${APP_VERSION}"
           apk="android/app/build/outputs/apk/release/app-release.apk"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$apk" --clobber
-          else
-            gh release create "$tag" "$apk" --target "$GITHUB_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
+            echo "::error::Version $tag already exists; refusing to replace its APK."
+            exit 1
           fi
+          # A higher run number on another branch is not proof it contains the
+          # previous stable release. Fail closed unless it is an ancestor.
+          mkdir -p "$RUNNER_TEMP/previous-release"
+          gh release download latest --pattern latest.json --dir "$RUNNER_TEMP/previous-release"
+          previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$RUNNER_TEMP/previous-release/latest.json")
+          if ! [[ "$previous" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid stable version in latest.json"; exit 1
+          fi
+          python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split("."))) > tuple(map(int,sys.argv[2].split("."))), "New version must be higher than stable"' "$APP_VERSION" "$previous"
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/v${previous}...${GITHUB_SHA}" --jq .status)
+          if [[ "$status" != ahead && "$status" != identical ]]; then
+            echo "::error::Current commit does not contain stable v${previous} ($status); refusing release."
+            exit 1
+          fi
+          gh release create "$tag" "$apk" --target "$GITHUB_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
           cp "$apk" "$RUNNER_TEMP/app-latest.apk"
           python3 - <<'PY'
           import json, os
