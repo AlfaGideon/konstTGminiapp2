@@ -18,9 +18,17 @@ const ADVANTAGES = [
   },
 ];
 
+const STEPS = [
+  { number: '01', title: 'Опишите идею', text: 'Одно-два предложения о том, что хотите получить.' },
+  { number: '02', title: 'Соберите основу', text: 'Orbit предложит структуру, тексты и стиль.' },
+  { number: '03', title: 'Заберите результат', text: 'Код готов — публикуйте и развивайте.' },
+];
+
 export default function App() {
   return (
     <main className="app-shell">
+      <div className="glow" aria-hidden="true" />
+
       <header className="topbar">
         <a className="brand" href="#home">Orbit<span>.</span></a>
         <nav aria-label="Основная навигация">
@@ -31,10 +39,34 @@ export default function App() {
       </header>
 
       <section className="hero" id="home">
-        <p className="eyebrow">ВАШИ ИДЕИ — БЕЗ ГРАНИЦ</p>
-        <h1>Создавайте<br /><span>что угодно.</span></h1>
-        <p className="subhead">От первой идеи до готового приложения. Всё начинается с простого разговора.</p>
-        <button className="primary" type="button">Начать проект <span aria-hidden="true">↗</span></button>
+        <p className="eyebrow">Ваши идеи — без границ</p>
+        <h1>
+          Создавайте<br />
+          <span>что угодно.</span>
+        </h1>
+        <p className="subhead">
+          От первой идеи до готового приложения. Всё начинается с простого разговора.
+        </p>
+        <div className="hero-actions">
+          <button className="primary" type="button">
+            Начать проект <span aria-hidden="true">↗</span>
+          </button>
+          <a className="ghost" href="#features">Как это работает</a>
+        </div>
+      </section>
+
+      <section className="steps" aria-label="Как это работает">
+        <ol className="steps-list">
+          {STEPS.map((step) => (
+            <li className="step" key={step.number}>
+              <span className="step-number" aria-hidden="true">{step.number}</span>
+              <div>
+                <h3>{step.title}</h3>
+                <p>{step.text}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
       </section>
 
       <section className="advantages" id="features" aria-labelledby="advantages-title">
@@ -48,6 +80,14 @@ export default function App() {
             </article>
           ))}
         </div>
+      </section>
+
+      <section className="cta">
+        <h2>Готовы начать?</h2>
+        <p>Первый проект занимает меньше времени, чем чашка кофе.</p>
+        <button className="primary" type="button">
+          Создать проект <span aria-hidden="true">↗</span>
+        </button>
       </section>
 
       <footer id="about">Сделано вокруг вашей идеи.</footer>
