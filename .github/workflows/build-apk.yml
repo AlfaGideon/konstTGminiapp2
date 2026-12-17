@@ -8,6 +8,10 @@ on:
         required: false
         type: boolean
         default: false
+      app_version:
+        description: Optional Android version, such as 0.1.37 (defaults to 0.1.<run number>)
+        required: false
+        type: string
   push:
     branches:
       - arena/be30c23d-konsttgminiapp2
@@ -27,6 +31,27 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
+      - name: Resolve app version
+        id: app_version
+        env:
+          REQUESTED_APP_VERSION: ${{ inputs.app_version }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          version="${REQUESTED_APP_VERSION:-}"
+          if [ -z "$version" ] && [[ "${COMMIT_MESSAGE:-}" =~ \[app-version=([0-9]+\.[0-9]+\.[0-9]+)\] ]]; then
+            version="${BASH_REMATCH[1]}"
+          fi
+          if [ -z "$version" ]; then
+            version="$APP_VERSION"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid app version: $version"
+            exit 1
+          fi
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+          echo "Building app version $version (Android versionCode $GITHUB_RUN_NUMBER)"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -60,7 +85,8 @@ jobs:
 
       - name: Generate versioned Android project and branded launcher icons
         env:
-          VITE_APP_VERSION: ${{ env.APP_VERSION }}
+          APP_VERSION: ${{ steps.app_version.outputs.value }}
+          VITE_APP_VERSION: ${{ steps.app_version.outputs.value }}
         run: |
           npx cap add android
           python3 - <<'PY'
@@ -81,8 +107,9 @@ jobs:
         env:
           ANDROID_SIGNING_PASSPHRASE: ${{ secrets.ANDROID_SIGNING_PASSPHRASE }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          PUBLISH_RELEASE: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish_release) || (github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-release]')) }}
         run: |
+          echo "publish_release=${PUBLISH_RELEASE:-false}" >> "$GITHUB_OUTPUT"
           if [ -z "${ANDROID_SIGNING_PASSPHRASE:-}" ]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "No signing passphrase configured; this run will build a debug APK only."
@@ -171,15 +198,16 @@ jobs:
           retention-days: 14
 
       - name: Persist encrypted signing identity
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release && steps.signing.outputs.enabled == 'true' && steps.signing.outputs.first_key == 'true'
+        if: steps.signing.outputs.publish_release == 'true' && steps.signing.outputs.enabled == 'true' && steps.signing.outputs.first_key == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create sborka-signing-key /tmp/sborka-signing-key.enc --target "$GITHUB_SHA" --prerelease --title "Encrypted Android signing identity" --notes "Encrypted with the repository signing passphrase; required to sign future APK updates."
 
       - name: Publish signed APK update release
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release && steps.signing.outputs.enabled == 'true'
+        if: steps.signing.outputs.publish_release == 'true' && steps.signing.outputs.enabled == 'true'
         env:
+          APP_VERSION: ${{ steps.app_version.outputs.value }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="v${APP_VERSION}"
