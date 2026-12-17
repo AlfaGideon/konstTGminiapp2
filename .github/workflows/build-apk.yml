@@ -227,6 +227,9 @@ jobs:
     if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-existing-run=') }}
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
       - name: Resolve and verify existing build
         id: source
         env:
@@ -286,14 +289,15 @@ jobs:
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          apk="existing-apk/app-release.apk"
-          if [ ! -s "$apk" ]; then
+          apk="$(find existing-apk -maxdepth 6 -type f -name app-release.apk -print -quit)"
+          if [ -z "$apk" ] || [ ! -s "$apk" ]; then
             echo "::error::Signed release APK artifact was not found"
+            find existing-apk -maxdepth 6 -type f -print || true
             exit 1
           fi
           tag="v${APP_VERSION}"
-          if gh release view "$tag" >/dev/null 2>&1; then
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::Release $tag already exists; refusing to overwrite it"
             exit 1
           fi
-          gh release create "$tag" "$apk" --target "$SOURCE_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
+          gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
