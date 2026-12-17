@@ -225,6 +225,9 @@ jobs:
   publish-existing-apk:
     name: Publish an existing APK artifact (no rebuild)
     if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-existing-run=') }}
+    permissions:
+      actions: read
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source
