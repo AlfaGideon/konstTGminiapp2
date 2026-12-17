@@ -306,7 +306,7 @@ jobs:
             exit 1
           fi
           set +e
-          release_output="$(gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK." 2>&1)"
+          release_output="$(gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK." 2>&1)"
           release_status=$?
           set -e
           if [ "$release_status" -ne 0 ]; then
