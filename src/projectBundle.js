@@ -89,19 +89,67 @@ function rewritePublicAssetAttributes(source, publicAssets) {
     .replace(/(\b(?:src|href|poster)\s*=\s*\{\s*)(["'])(\/[^"'\\\s]+)\2(\s*\})/gi, replaceAsset);
 }
 
+function splitImportQuery(specifier) {
+  const value = String(specifier || '');
+  const queryStart = value.indexOf('?');
+  return { pathname: queryStart < 0 ? value : value.slice(0, queryStart), query: queryStart < 0 ? '' : value.slice(queryStart + 1) };
+}
+
 function packageParts(specifier) {
-  const parts = specifier.split('/');
-  const packageName = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+  const { pathname } = splitImportQuery(specifier);
+  const parts = pathname.split('/');
+  const packageName = pathname.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
   return { packageName, subpath: parts.slice(packageName.split('/').length).join('/') };
 }
 
-function externalUrl(specifier, dependencies) {
-  const { packageName, subpath } = packageParts(specifier);
+function nodeModulesPackageSpecifier(specifier, importer) {
+  const raw = String(specifier || '').replaceAll('\\', '/');
+  if (raw.startsWith('node_modules/')) return raw.slice('node_modules/'.length);
+  if (!raw.startsWith('.') && !raw.startsWith('/')) return null;
+
+  const { pathname, query } = splitImportQuery(raw);
+  const importerDirectory = importer ? importer.split('/').slice(0, -1).join('/') : '';
+  const projectPath = cleanPath(pathname.startsWith('/')
+    ? pathname.slice(1)
+    : `${importerDirectory ? `${importerDirectory}/` : ''}${pathname}`);
+  if (!projectPath) return null;
+
+  const parts = projectPath.split('/');
+  const nodeModulesIndex = parts.lastIndexOf('node_modules');
+  if (nodeModulesIndex < 0) return null;
+  const packagePath = parts.slice(nodeModulesIndex + 1);
+  const packageLength = packagePath[0]?.startsWith('@') ? 2 : 1;
+  if (packagePath.length < packageLength) return null;
+  const packageName = packagePath.slice(0, packageLength).join('/');
+  const subpath = packagePath.slice(packageLength).join('/');
+  return `${packageName}${subpath ? `/${subpath}` : ''}${query ? `?${query}` : ''}`;
+}
+
+function dependencyVersion(packageName, dependencies) {
   const range = dependencies[packageName];
   if (!range) throw new Error(`Пакет «${packageName}» не указан в package.json и не может быть подключён в предпросмотре.`);
-  const version = String(range).match(/\d+(?:\.\d+){0,2}(?:-[\da-z.-]+)?/i)?.[0] || 'latest';
+  return String(range).match(/\d+(?:\.\d+){0,2}(?:-[\da-z.-]+)?/i)?.[0] || 'latest';
+}
+
+function packageAssetUrl(specifier, dependencies) {
+  const { pathname, query } = splitImportQuery(specifier);
+  if (!query || pathname.startsWith('.') || pathname.startsWith('/')) return null;
+  if (!new URLSearchParams(query).has('url')) return null;
+  const { packageName, subpath } = packageParts(pathname);
+  if (!packageName || !subpath || !dependencies[packageName]) return null;
+  const version = dependencyVersion(packageName, dependencies);
+  return `https://cdn.jsdelivr.net/npm/${packageName}@${version}/${subpath}`;
+}
+
+function externalUrl(specifier, dependencies) {
+  const { pathname, query } = splitImportQuery(specifier);
+  const { packageName, subpath } = packageParts(pathname);
+  const version = dependencyVersion(packageName, dependencies);
   const path = `https://esm.sh/${packageName}@${version}${subpath ? `/${subpath}` : ''}`;
-  return specifier === 'react' ? path : `${path}?external=react`;
+  const parameters = new URLSearchParams(query);
+  if (pathname !== 'react') parameters.set('external', 'react');
+  const search = parameters.toString();
+  return search ? `${path}?${search}` : path;
 }
 
 /** Bundle a Vite-style app from in-memory project files. The esbuild API is injected for browser/Node use. */
@@ -161,23 +209,37 @@ export async function bundleProjectSources(esbuild, { files, assets = [], entry,
     plugins: [{
       name: 'sborka-in-memory-project',
       setup(build) {
+        const resolvePackageImport = specifier => {
+          const assetUrl = packageAssetUrl(specifier, dependencies);
+          if (assetUrl) return { path: assetUrl, namespace: 'sborka-preview-package-asset' };
+          const { packageName } = packageParts(specifier);
+          if (!dependencies[packageName]) {
+            return { errors: [{ text: `Пакет «${packageName}» не указан в package.json и не может быть подключён в предпросмотре.` }] };
+          }
+          externalImports.add(specifier);
+          return { path: specifier, external: true };
+        };
+
         build.onResolve({ filter: /.*/ }, args => {
           if (args.kind === 'entry-point') return { path: safeEntry, namespace: 'project' };
           if (Object.prototype.hasOwnProperty.call(previewPlatformShims, args.path)) return { path: args.path, namespace: 'sborka-preview-platform' };
           if (args.kind === 'url-token' && /^(?:https?:|data:|blob:)/i.test(args.path)) return { path: args.path, external: true };
           if (/^(?:https?:|data:|blob:)/i.test(args.path)) return { path: args.path, external: true };
+          const nodeModulesImport = nodeModulesPackageSpecifier(args.path, args.importer);
           if (args.path.startsWith('.') || args.path.startsWith('/') || args.path.startsWith('@/') || args.path.startsWith('~/')) {
             const resolved = resolveProjectFile(filesByPath, args.path, args.importer);
-            if (!resolved) {
-              if (args.kind === 'url-token') return { path: args.path, external: true };
-              return { errors: [{ text: `Не найден локальный файл «${args.path}» (из ${args.importer || safeEntry}).` }] };
-            }
-            return { path: resolved, namespace: 'project' };
+            if (resolved) return { path: resolved, namespace: 'project' };
+            if (args.kind === 'url-token') return { path: args.path, external: true };
+            if (nodeModulesImport) return resolvePackageImport(nodeModulesImport);
+            return { errors: [{ text: `Не найден локальный файл «${args.path}» (из ${args.importer || safeEntry}).` }] };
           }
           if (args.kind === 'url-token') return { path: args.path, external: true };
-          externalImports.add(args.path);
-          return { path: args.path, external: true };
+          return resolvePackageImport(nodeModulesImport || args.path);
         });
+        build.onLoad({ filter: /.*/, namespace: 'sborka-preview-package-asset' }, args => ({
+          contents: `export default ${JSON.stringify(args.path)};`,
+          loader: 'js',
+        }));
         build.onLoad({ filter: /.*/, namespace: 'sborka-preview-platform' }, args => ({
           contents: previewPlatformShims[args.path],
           loader: 'js',

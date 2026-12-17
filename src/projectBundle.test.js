@@ -84,3 +84,19 @@ test('Capacitor native-only modules are replaced with safe browser-preview shims
   assert.doesNotMatch(bundle.javascript, /(?:from|import)\s*["']@capacitor\//);
   assert.match(bundle.javascript, /"web"/);
 });
+
+test('relative node_modules imports resolve declared packages and Vite-style ?url assets', async () => {
+  const files = [
+    { path: 'package.json', content: JSON.stringify({ dependencies: { 'esbuild-wasm': '^0.28.2' } }) },
+    { path: 'src/project-preview.js', content: [
+      "import wasmUrl from '../node_modules/esbuild-wasm/esbuild.wasm?url';",
+      "import * as esbuildBrowser from '../node_modules/esbuild-wasm/esm/browser.js';",
+      'export { wasmUrl, esbuildBrowser };',
+    ].join('\n') },
+  ];
+  const bundle = await bundleProjectSources(esbuild, { files, entry: 'src/project-preview.js' });
+  assert.ok(bundle.externalImports.includes('esbuild-wasm/esm/browser.js'));
+  assert.match(bundle.importMap['esbuild-wasm/esm/browser.js'], /^https:\/\/esm\.sh\/esbuild-wasm@0\.28\.2\/esm\/browser\.js\?external=react$/);
+  assert.match(bundle.javascript, /https:\/\/cdn\.jsdelivr\.net\/npm\/esbuild-wasm@0\.28\.2\/esbuild\.wasm/);
+  assert.doesNotMatch(bundle.javascript, /\.\.\/node_modules\/esbuild-wasm/);
+});
