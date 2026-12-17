@@ -77,11 +77,11 @@ jobs:
           npm run android:sync
 
       - name: Configure stable APK signing key
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
         id: signing
         env:
           ANDROID_SIGNING_PASSPHRASE: ${{ secrets.ANDROID_SIGNING_PASSPHRASE }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           if [ -z "${ANDROID_SIGNING_PASSPHRASE:-}" ]; then
             echo "enabled=false" >> "$GITHUB_OUTPUT"
@@ -95,6 +95,11 @@ jobs:
             openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:ANDROID_SIGNING_PASSPHRASE -in /tmp/sborka-signing-key.enc -out "$key_path"
             echo "first_key=false" >> "$GITHUB_OUTPUT"
           else
+            if [ "${PUBLISH_RELEASE:-false}" != "true" ]; then
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              echo "No stable signing key exists; skipping key generation for an artifact-only build."
+              exit 0
+            fi
             keytool -genkeypair -noprompt -keystore "$key_path" -storetype JKS -storepass "$ANDROID_SIGNING_PASSPHRASE" -keypass "$ANDROID_SIGNING_PASSPHRASE" -alias sborka-release -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Sborka Android App,O=Sborka,C=RU" >/dev/null 2>&1
             openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt -pass env:ANDROID_SIGNING_PASSPHRASE -in "$key_path" -out /tmp/sborka-signing-key.enc
             echo "first_key=true" >> "$GITHUB_OUTPUT"
