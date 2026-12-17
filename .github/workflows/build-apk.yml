@@ -2,9 +2,15 @@ name: Build Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a signed APK release to GitHub Releases (not needed for an installable build artifact)
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
-      - arena/279a4253-konsttgminiapp2
+      - arena/be30c23d-konsttgminiapp2
 
 permissions:
   contents: write
@@ -71,6 +77,7 @@ jobs:
           npm run android:sync
 
       - name: Configure stable APK signing key
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release
         id: signing
         env:
           ANDROID_SIGNING_PASSPHRASE: ${{ secrets.ANDROID_SIGNING_PASSPHRASE }}
@@ -159,14 +166,14 @@ jobs:
           retention-days: 14
 
       - name: Persist encrypted signing identity
-        if: steps.signing.outputs.enabled == 'true' && steps.signing.outputs.first_key == 'true'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release && steps.signing.outputs.enabled == 'true' && steps.signing.outputs.first_key == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create sborka-signing-key /tmp/sborka-signing-key.enc --target "$GITHUB_SHA" --prerelease --title "Encrypted Android signing identity" --notes "Encrypted with the repository signing passphrase; required to sign future APK updates."
 
       - name: Publish signed APK update release
-        if: steps.signing.outputs.enabled == 'true'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release && steps.signing.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

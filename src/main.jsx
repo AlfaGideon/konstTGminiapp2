@@ -1,8 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Browser } from '@capacitor/browser';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, Cloud, Code2, Command, Download, ExternalLink, Eye, EyeOff, FileCode2, FilePlus2, GitBranch, Github, GitPullRequest, History, KeyRound, LoaderCircle, LockKeyhole, Menu, MessageSquare, MoreHorizontal, Plus, RefreshCw, Rocket, Send, Settings2, ShieldCheck, Sparkles, TerminalSquare, Trash2, X, Zap } from 'lucide-react';
+import { AGENT_TOOLS, BUILDER_UI_STORAGE_KEY, DEFAULT_AGENT_ACCENT, DEFAULT_BUILDER_UI, applyBuilderWidgetActions, inferBuilderUiActions, mergeFilesByPath, normalizeProjectPath, parseAgentResponse, sanitizeUiActions, summarizeUiActions, validateAgentFiles } from './agentProtocol.js';
+import { buildLiveProjectPreview } from './livePreview.js';
+import { BuilderWidgetSlot } from './builderWidgets.jsx';
 import './style.css';
 
 const defaults = { provider: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' };
@@ -17,6 +20,65 @@ function providerHttpError(status, detail='') {
   else{e.title=`Ошибка API ${status}`;e.message=detail||'Провайдер не смог выполнить запрос.';}
   if(detail&&status!==401&&status!==403)e.message+=` Детали: ${detail.slice(0,180)}`;
   return e;
+}
+function parseJsonPayload(value) {
+  if (value && typeof value === 'object') return value;
+  if (typeof value !== 'string') return {};
+  try { return JSON.parse(value); } catch { return { error: { message: value.slice(0, 500) } }; }
+}
+async function requestJson(url, { method = 'GET', headers = {}, body, connectTimeout = 15000, readTimeout = 30000 } = {}) {
+  if (Capacitor.isNativePlatform()) {
+    const response = await CapacitorHttp.request({ url, method, headers, data: body, connectTimeout, readTimeout });
+    return { status: response.status, payload: parseJsonPayload(response.data) };
+  }
+  const response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await response.text();
+  return { status: response.status, payload: parseJsonPayload(text) };
+}
+function supportsAgentToolsError(error) {
+  const detail = String(error?.message || '').toLowerCase();
+  return [400, 404, 422].includes(error?.status)
+    && /(tool|function)/i.test(detail)
+    && /(unsupported|not support|unknown|invalid|not allowed|not permitted|not enabled|disabled|not available|unavailable|tool_choice|additional propert|extra fields|не поддерж|неподдерж|неизвест.*(?:tool|function))/i.test(detail);
+}
+function readSavedLocalFiles(fallback) {
+  try {
+    const saved = JSON.parse(localStorage.getItem('sborka-local-files') || 'null');
+    if (!Array.isArray(saved) || !saved.length) return fallback;
+    const safe = saved.filter(file => normalizeProjectPath(file?.path) === file?.path && typeof file?.content === 'string').slice(0, 100);
+    return safe.length ? safe : fallback;
+  } catch { return fallback; }
+}
+function readSavedBuilderUi() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(BUILDER_UI_STORAGE_KEY) || 'null');
+    const legacyTheme = JSON.parse(localStorage.getItem('sborka-ui-theme') || '{}');
+    const source = saved && typeof saved === 'object' ? saved : { theme: legacyTheme, widgets: [] };
+    const safe = sanitizeUiActions({ theme: source.theme, widgets: source.widgets }, []);
+    return {
+      theme: { ...DEFAULT_BUILDER_UI.theme, ...(safe.theme || {}) },
+      widgets: safe.widgets || [],
+    };
+  } catch {
+    return { theme: { ...DEFAULT_BUILDER_UI.theme }, widgets: [] };
+  }
+}
+function buildAgentSystemPrompt({ files, selectedFile, repoLabel, includeFileContents = false }) {
+  const promptLimit = 120_000;
+  const orderedFiles = [...files].sort((a, b) => Number(b.path === selectedFile) - Number(a.path === selectedFile));
+  let remaining = promptLimit;
+  let omitted = 0;
+  const fileContext = includeFileContents
+    ? orderedFiles.map(file => {
+        if (remaining <= 0) { omitted += 1; return ''; }
+        const content = file.content.slice(0, remaining);
+        remaining -= content.length;
+        if (content.length < file.content.length) omitted += 1;
+        return `--- FILE: ${file.path} ---\n${content}`;
+      }).filter(Boolean).join('\n\n')
+    : `Доступные файлы (их содержимое можно читать функцией read_project_file):\n${files.map(file => file.path).join('\n')}\n\nТекущий файл редактора: ${selectedFile || 'не выбран'}`;
+  const truncationNote = includeFileContents && omitted ? `\n\nВ контекст не поместились полностью ${omitted} файл(а). Не изменяй усечённый файл; попроси пользователя открыть/уточнить нужный файл.` : '';
+  return `Ты — AI-агент внутри приложения-конструктора «Сборка». Рабочий проект: ${repoLabel}. В проекте загружено ${files.length} текстовых файлов.\n\nУ тебя есть инструменты клиента: list_project_files, read_project_file, propose_file_changes и update_builder_ui. Используй list/read, чтобы проверить фактические файлы проекта перед правками. Когда пользователь просит прочитать/проверить файл — действительно вызови read_project_file и затем ответь по его содержимому. Для изменения исходников вызывай propose_file_changes с полным новым содержимым файлов; не утверждай, что файл изменён до подтверждения пользователя. Никакие файлы не коммитятся и не отправляются в GitHub без явного действия пользователя.\n\nИнтерфейс самого приложения-конструктора и интерфейс сайта/приложения в проекте — разные вещи. Запросы изменить акцент, открыть вкладку или выбрать файл в «Сборке» выполняй через update_builder_ui. Действие применяется сразу только если пользователь отдельно включил разрешение управлять интерфейсом без подтверждения; иначе клиент показывает кнопки подтверждения/отклонения. Не утверждай, что действие выполнено, пока пользователь его не подтвердил. Для акцента используй theme.accent с HEX-цветом, например #4f8cff. Код проекта меняй через propose_file_changes. Поддерживаемые UI-действия: частичная тема theme.accent/theme.density/theme.fontScale; widgets (массив виджетов {id,type,slot,props}, добавление или замена по id); removeWidgets (массив id); updateWidgets (массив {id,props}, безопасное слияние props); panel=chat|files|preview; selectedFile (только путь из проекта); notification. Тема по умолчанию {accent:#4f8cff,density:normal,fontScale:1}; её состояние и виджеты сохраняются клиентом. Разрешённые слоты: composer-above и chat-messages-top. Тип timer показывает секундомер или обратный отсчёт (props.mode=stopwatch|countdown, props.durationSeconds, props.title), с кнопками старт/пауза/сброс и сохранением состояния. Допустимые безопасные отображаемые типы также text, badge, notice, callout и card; неизвестный тип может быть скрыт. Передавай только данные, не HTML/JS/обработчики. Не выполняй команды, не заявляй о доступе к ОС/произвольной файловой системе, не запрашивай и не раскрывай секреты.\n\nЕсли вызов инструментов недоступен, верни только JSON: {"message":"ответ на русском","files":[{"path":"относительный путь","content":"полный файл"}],"ui":{"theme":{"accent":"#4f8cff","density":"normal","fontScale":1},"widgets":[{"id":"deadline","type":"timer","slot":"chat-messages-top","props":{"mode":"countdown","durationSeconds":300,"title":"До запуска"}}],"removeWidgets":[],"updateWidgets":[],"panel":"files","selectedFile":"src/main.jsx","notification":"Готово"}}. Поля files и ui необязательны; если изменений нет — files: []. Не используй markdown. Не изменяй .github, workflow/CI, публикационные скрипты, бинарные файлы и пути с ..; не добавляй вредоносный код.\n\n${fileContext}${truncationNote}`;
 }
 // GitHub OAuth Client IDs are public identifiers; never embed a client secret in the APK.
 const githubClientId = import.meta.env.VITE_GITHUB_CLIENT_ID || 'Ov23liAsui14sqDa1JJH';
@@ -42,15 +104,31 @@ async function postOAuthForm(url, params) {
   if (!response.ok) throw new Error(data.error_description || `GitHub OAuth ${response.status}`);
   return data;
 }
-function buildStaticPreview(indexHtml, files, owner='', repo='', branch='main') {
+function buildStaticPreview(indexHtml, files, owner='', repo='', branch='main', assets=[]) {
   const documentNode = new DOMParser().parseFromString(indexHtml, 'text/html');
   const findFile = (ref) => {
     const clean = decodeURIComponent((ref || '').split(/[?#]/)[0]).replace(/^\.\//, '').replace(/^\//, '');
     if (!clean || /^(https?:|data:|blob:|#)/i.test(ref || '')) return null;
     return files.find(f => f.path === clean) || files.find(f => f.path.endsWith(`/${clean}`)) || files.find(f => f.path.split('/').at(-1) === clean.split('/').at(-1));
   };
+  const inlineAsset = ref => {
+    const clean = decodeURIComponent((ref || '').split(/[?#]/)[0]).replace(/^\.\//, '').replace(/^\//, '');
+    if (!clean || /^(https?:|data:|blob:|#)/i.test(ref || '')) return null;
+    const local = findFile(ref);
+    if (local && /\.svg$/i.test(local.path)) return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(local.content)}`;
+    const asset = assets.find(item => item.path === clean || item.path.endsWith(`/${clean}`) || item.path.split('/').at(-1) === clean.split('/').at(-1));
+    return asset?.dataUrl || null;
+  };
   const moduleScripts = [...documentNode.querySelectorAll('script[type="module"]')];
-  if (moduleScripts.length) return { ok:false, reason:'Этот проект использует JavaScript-модули (например, React/Vite). Для настоящего предпросмотра ему нужна сборка проекта; исходники не запускаются прямо в APK.' };
+  if (moduleScripts.length) return { ok:false, reason:'Не удалось выбрать локальную module-сборку для предпросмотра проекта.' };
+  documentNode.querySelectorAll('img[src],source[src],audio[src],video[src],video[poster],link[rel~="icon"][href]').forEach(element => {
+    for (const attribute of ['src', 'poster', 'href']) {
+      const ref = element.getAttribute(attribute);
+      if (!ref) continue;
+      const dataUrl = inlineAsset(ref);
+      if (dataUrl) element.setAttribute(attribute, dataUrl);
+    }
+  });
   documentNode.querySelectorAll('link[rel="stylesheet"]').forEach(link => {
     const cssFile = findFile(link.getAttribute('href'));
     if (cssFile) { const style = documentNode.createElement('style'); style.textContent = cssFile.content; link.replaceWith(style); }
@@ -72,6 +150,7 @@ function App() {
   const [config, setConfig] = useState(() => ({ ...defaults, ...JSON.parse(localStorage.getItem('sborka-config') || '{}') }));
   const [gh, setGh] = useState(() => JSON.parse(localStorage.getItem('sborka-github') || '{"owner":"","repo":"","branch":"main"}'));
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('sborka-key') || '');
+  const [allowAgentUi, setAllowAgentUi] = useState(() => localStorage.getItem('sborka-agent-ui-autonomy') === 'true');
   const [apiStatus, setApiStatus] = useState({ state: 'unverified', message: 'Подключение ещё не проверялось' });
   const [modelCatalog, setModelCatalog] = useState([]);
   const [modelListStatus, setModelListStatus] = useState({state:'idle',message:'Загрузите модели из API или введите их ID вручную'});
@@ -88,24 +167,44 @@ function App() {
   const [showApiKey, setShowApiKey] = useState(false);
   const [showGithubKey, setShowGithubKey] = useState(false);
   const [selectedFile, setSelectedFile] = useState('src/App.jsx');
-  const [files, setFiles] = useState(initialFiles);
-  const [previewHtml, setPreviewHtml] = useState(initialFiles.find(f=>f.path==='index.html')?.content || '');
-  const [previewUrl, setPreviewUrl] = useState('');
-  const [previewMode, setPreviewMode] = useState('sample');
-  const [previewMessage, setPreviewMessage] = useState('Демонстрационная страница локального проекта');
+  const [files, setFiles] = useState(() => readSavedLocalFiles(initialFiles));
+  const [previewAssets, setPreviewAssets] = useState([]);
+  const [builderUi, setBuilderUi] = useState(readSavedBuilderUi);
+  const agentAccent = builderUi.theme.accent || DEFAULT_AGENT_ACCENT;
+  const [previewHtml, setPreviewHtml] = useState(() => localStorage.getItem('sborka-local-files') ? '' : initialFiles.find(f=>f.path==='index.html')?.content || '');
+  const [previewMode, setPreviewMode] = useState(() => localStorage.getItem('sborka-local-files') ? 'building' : 'sample');
+  const [previewMessage, setPreviewMessage] = useState(() => localStorage.getItem('sborka-local-files') ? 'Подготавливаю локальный предпросмотр текущих файлов…' : 'Демонстрационная страница локального проекта');
+  const previewBuildId = useRef(0);
   const [message, setMessage] = useState('');
   const [messages, setMessages] = useState(starterMessages);
   const [pending, setPending] = useState(null);
+  const [pendingUi, setPendingUi] = useState(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState('');
   const [mobileMenu, setMobileMenu] = useState(false);
   const [mobilePanel, setMobilePanel] = useState('chat');
   const connectedRepo = gh.owner && gh.repo;
-  const currentFile = files.find(f => f.path === selectedFile) || files[0];
+  const currentFile = pending?.files?.find(f => f.path === selectedFile) || files.find(f => f.path === selectedFile) || files[0];
   const editedFiles = pending?.files || [];
   const chatMessages = messages;
 
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3600); return () => clearTimeout(t); } }, [toast]);
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty('--accent', agentAccent);
+    root.style.setProperty('--agent-accent', agentAccent);
+    root.style.setProperty('--density', builderUi.theme.density || 'normal');
+    root.style.setProperty('--font-scale', String(builderUi.theme.fontScale || 1));
+    root.dataset.density = builderUi.theme.density || 'normal';
+  }, [agentAccent, builderUi.theme.density, builderUi.theme.fontScale]);
+  useEffect(() => {
+    try { localStorage.setItem(BUILDER_UI_STORAGE_KEY, JSON.stringify(builderUi)); } catch {}
+  }, [builderUi]);
+  useEffect(() => { if (files.length && !files.some(file => file.path === selectedFile)) setSelectedFile(files[0].path); }, [files, selectedFile]);
+  useEffect(() => {
+    if (localStorage.getItem('sborka-local-files')) void refreshProjectPreview(files);
+    return () => { previewBuildId.current += 1; };
+  }, []);
   useEffect(() => { checkForUpdates(false); }, []);
   useEffect(() => { if (githubToken) loadGithubRepos(githubToken).catch(e => setToast(`GitHub: ${e.message}`)); }, [githubToken]);
   useEffect(() => {
@@ -131,9 +230,9 @@ function App() {
     return () => { stopped = true; clearTimeout(timer); };
   }, [deviceSession]);
   async function loadGithubRepos(token) {
-    const response = await fetch('https://api.github.com/user/repos?affiliation=owner,collaborator,organization_member&per_page=100&sort=pushed', { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' } });
-    if (!response.ok) throw new Error(`не удалось получить список репозиториев (${response.status})`);
-    const repos = await response.json(); setGithubRepos(repos);
+    const response = await requestJson('https://api.github.com/user/repos?affiliation=owner,collaborator,organization_member&per_page=100&sort=pushed', { headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' } });
+    if (response.status < 200 || response.status >= 300) throw new Error(`не удалось получить список репозиториев (${response.status})`);
+    setGithubRepos(Array.isArray(response.payload) ? response.payload : []);
   }
   async function startGithubLogin() {
     if (!githubClientId) { setToast('В APK ещё не настроен GitHub OAuth Client ID'); return; }
@@ -148,7 +247,15 @@ function App() {
     } catch(e) { setToast(`Не удалось запустить вход через GitHub: ${e.message}`); }
     finally { setAuthBusy(false); }
   }
-  function disconnectGithub() { localStorage.removeItem('sborka-gh-token'); localStorage.removeItem('sborka-github'); setGithubToken(''); setGithubRepos([]); setGh({ owner: '', repo: '', branch: 'main' }); setDeviceSession(null); }
+  function disconnectGithub() {
+    localStorage.removeItem('sborka-gh-token'); localStorage.removeItem('sborka-github');
+    setGithubToken(''); setGithubRepos([]); setGh({ owner: '', repo: '', branch: 'main' }); setDeviceSession(null);
+    const localFiles = readSavedLocalFiles(initialFiles);
+    setFiles(localFiles); setPreviewAssets([]); setSelectedFile(localFiles[0]?.path || ''); setPending(null); setPendingUi(null);
+    const index = localFiles.find(file => file.path.toLowerCase() === 'index.html');
+    if (index) void refreshProjectPreview(localFiles, {}, []);
+    setToast('GitHub отключён; открыт локальный проект');
+  }
   function chooseGithubRepo(fullName) {
     const repo = githubRepos.find(r => r.full_name === fullName);
     if (!repo) return;
@@ -158,9 +265,18 @@ function App() {
   function saveSettings() {
     localStorage.setItem('sborka-config', JSON.stringify(config)); localStorage.setItem('sborka-key', apiKey);
     localStorage.setItem('sborka-github', JSON.stringify(gh)); localStorage.setItem('sborka-gh-token', githubToken);
-    setShowSettings(false); setShowApi(false); setShowGithub(false); setToast('Настройки сохранены на этом устройстве'); if(!showGithub&&apiKey.trim()&&config.baseUrl.trim())loadAvailableModels();
+    localStorage.setItem('sborka-agent-ui-autonomy', allowAgentUi ? 'true' : 'false');
+    const applyQueuedUi = allowAgentUi && pendingUi;
+    if (applyQueuedUi) { applyBuilderUiActions(pendingUi); setPendingUi(null); }
+    setShowSettings(false); setShowApi(false); setShowGithub(false);
+    setToast(applyQueuedUi ? 'Настройки сохранены; ожидавшие действия интерфейса применены' : 'Настройки сохранены на этом устройстве');
+    if(!showGithub&&apiKey.trim()&&config.baseUrl.trim())loadAvailableModels();
   }
-  function startNew() { setMessages([]); setPending(null); setMessage(''); setMobilePanel('chat'); setMobileMenu(false); }
+  function startNew() {
+    if (busy) return;
+    if ((pending?.files?.length || pendingUi) && !confirm('Есть неподтверждённые действия агента. Начать новый чат и отклонить их?')) return;
+    setMessages([]); setPending(null); setPendingUi(null); setMessage(''); setMobilePanel('chat'); setMobileMenu(false);
+  }
   function modelUrl() { return `${config.baseUrl.replace(/\/$/, '')}/chat/completions`; }
   async function loadAvailableModels() {
     if(!apiKey.trim()||!config.baseUrl.trim()){setModelListStatus({state:'error',message:'Сначала укажите базовый URL и API-ключ'});setApiStatus({state:'error',title:'Не хватает настроек',message:'Укажите URL шлюза и API-ключ.'});return;}
@@ -192,10 +308,10 @@ function App() {
   async function checkForUpdates(showMessage=true) {
     setUpdateInfo({state:'checking',message:'Проверяю GitHub Releases…'});
     try {
-      const response=await fetch('https://api.github.com/repos/AlfaGideon/konstTGminiapp2/releases/latest',{headers:{Accept:'application/vnd.github+json'}});
+      const response=await requestJson('https://api.github.com/repos/AlfaGideon/konstTGminiapp2/releases/latest',{headers:{Accept:'application/vnd.github+json'}});
       if(response.status===404){const message='Релиз с обновлением пока не опубликован';setUpdateInfo({state:'none',message});if(showMessage)setToast(message);return;}
-      if(!response.ok)throw new Error(`GitHub API ${response.status}`);
-      const release=await response.json(),version=(release.tag_name||'').replace(/^v/i,'');
+      if(response.status<200||response.status>=300)throw new Error(`GitHub API ${response.status}`);
+      const release=response.payload,version=(release.tag_name||'').replace(/^v/i,'');
       if(!version)throw new Error('Не удалось определить версию релиза');
       const apk=(release.assets||[]).find(asset=>asset.name.toLowerCase().endsWith('.apk'));
       if(compareVersions(version,appVersion)>0){
@@ -208,64 +324,358 @@ function App() {
   function invalidateApiStatus(clearModels=false) { setApiStatus({ state: 'unverified', message: 'Настройки изменены — проверьте подключение заново' }); if(clearModels){setModelCatalog([]);setModelListStatus({state:'idle',message:'Модели загрузятся из API без генерации токенов'});} }
   function handleApiKeyChange(value){const key=value.trim().replace(/^Bearer\s+/i,'');setApiKey(key);invalidateApiStatus(true);if(key.startsWith('sk-lch-')&&config.provider!=='Lachuga'){setConfig({...config,provider:'Lachuga',baseUrl:'https://lachuga.shop/api/llm/v1',model:''});setToast('Шлюз Lachuga распознан; после сохранения автоматически загрузим модели.');}}
   async function testApiConnection(){await loadAvailableModels();}
+  function applyBuilderUiActions(rawActions, availableFiles = mergeFilesByPath(files, pending?.files || [])) {
+    const actions = sanitizeUiActions(rawActions, availableFiles);
+    const summaries = summarizeUiActions(actions);
+    if (actions.theme || actions.widgets || actions.removeWidgets || actions.updateWidgets) {
+      setBuilderUi(previous => ({
+        theme: { ...previous.theme, ...(actions.theme || {}) },
+        widgets: applyBuilderWidgetActions(previous.widgets, actions),
+      }));
+      if (actions.theme?.accent) {
+        try { localStorage.setItem('sborka-ui-theme', JSON.stringify({ accent: actions.theme.accent })); } catch {}
+      }
+    }
+    if (actions.selectedFile) {
+      setSelectedFile(actions.selectedFile);
+      if (!actions.panel) setMobilePanel('files');
+    }
+    if (actions.panel) setMobilePanel(actions.panel);
+    if (actions.notification) setToast(actions.notification);
+    else if (summaries.length) setToast(`Интерфейс обновлён: ${summaries.slice(0, 2).join(' · ')}`);
+    return { actions, summaries };
+  }
+  function requestBuilderUiActions(rawActions, availableFiles = mergeFilesByPath(files, pending?.files || [])) {
+    const actions = sanitizeUiActions(rawActions, availableFiles);
+    const summaries = summarizeUiActions(actions);
+    if (!summaries.length) return { actions: {}, summaries: [], pending: false };
+    if (allowAgentUi) return { ...applyBuilderUiActions(actions, availableFiles), pending: false };
+    setPendingUi(previous => {
+      const merged = { ...(previous || {}), ...actions };
+      if (previous?.theme || actions.theme) merged.theme = { ...(previous?.theme || {}), ...(actions.theme || {}) };
+      if (previous?.widgets || actions.widgets) {
+        const widgets = [...(previous?.widgets || [])];
+        for (const widget of actions.widgets || []) {
+          const index = widgets.findIndex(existing => existing.id === widget.id);
+          if (index < 0) widgets.push(widget); else widgets[index] = widget;
+        }
+        merged.widgets = widgets;
+      }
+      if (previous?.removeWidgets || actions.removeWidgets || actions.widgets) {
+        const removed = new Set(previous?.removeWidgets || []);
+        for (const widget of actions.widgets || []) removed.delete(widget.id);
+        for (const id of actions.removeWidgets || []) {
+          removed.add(id);
+          if (merged.widgets) merged.widgets = merged.widgets.filter(widget => widget.id !== id);
+        }
+        if (removed.size) merged.removeWidgets = [...removed]; else delete merged.removeWidgets;
+      }
+      if (previous?.updateWidgets || actions.updateWidgets) {
+        const updates = [...(previous?.updateWidgets || [])];
+        for (const update of actions.updateWidgets || []) {
+          const index = updates.findIndex(existing => existing.id === update.id);
+          if (index < 0) updates.push(update);
+          else updates[index] = { ...updates[index], props: { ...updates[index].props, ...update.props } };
+        }
+        merged.updateWidgets = updates;
+      }
+      return merged;
+    });
+    return { actions, summaries, pending: true };
+  }
+  function confirmPendingUiActions() {
+    if (!pendingUi) return;
+    const result = applyBuilderUiActions(pendingUi, mergeFilesByPath(files, pending?.files || []));
+    setPendingUi(null);
+    setToast(result.summaries.length ? `Действия интерфейса применены: ${result.summaries.slice(0, 2).join(' · ')}` : 'Действия интерфейса применены');
+  }
+  function rejectPendingUiActions() {
+    if (!pendingUi) return;
+    setPendingUi(null);
+    setToast('Действия интерфейса отклонены');
+  }
+  function setAgentUiPermission(enabled) {
+    setAllowAgentUi(enabled);
+    try { localStorage.setItem('sborka-agent-ui-autonomy', enabled ? 'true' : 'false'); } catch {}
+    if (enabled && pendingUi) {
+      const result = applyBuilderUiActions(pendingUi, mergeFilesByPath(files, pending?.files || []));
+      setPendingUi(null);
+      setToast(result.summaries.length ? `Разрешение сохранено; применено: ${result.summaries.slice(0, 2).join(' · ')}` : 'Разрешение сохранено; ожидавшее действие применено');
+    } else {
+      setToast(enabled ? 'AI может управлять интерфейсом без отдельного подтверждения' : 'Действия AI с интерфейсом будут запрашивать подтверждение');
+    }
+  }
   async function sendMessage(text = message) {
     const prompt = text.trim(); if (!prompt || busy) return;
     if (!apiKey) { setShowSettings(true); setShowApi(true); setToast('Сначала добавьте API-ключ модели'); return; }
-    setMessage(''); setBusy(true); setPending(null); setApiStatus({state:'checking',message:'Запрос отправлен выбранной модели…'});
+    const explicitUiRequest = inferBuilderUiActions(prompt);
+    const workingFiles = mergeFilesByPath(files, pending?.files || []);
+    const previousPending = pending;
+    setMessage(''); setBusy(true); setApiStatus({state:'checking',message:'Агент изучает проект и выполняет доступные действия…'});
     const next = [...chatMessages, { role: 'user', text: prompt, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) }];
     setMessages(next);
     const history = next.slice(-10).map(m => ({ role: m.role, content: m.text }));
-    const sys = `Ты AI-помощник внутри визуального конструктора приложений. Помогай менять код проекта безопасно и точно. Верни только корректный JSON без markdown в формате: {"message":"краткий ответ на русском","files":[{"path":"относительный путь","content":"полное содержимое файла"}]}. Если нужны изменения — включай полное новое содержимое каждого файла. Не создавай секреты, не добавляй вредоносные функции, не изменяй workflow, CI, скрипты публикации, конфигурацию доступа/авторизации без прямой просьбы. Пути только внутри проекта, без .., абсолютных путей, бинарных файлов. Не выполняй команды и не публикуй изменения. Если изменений не нужно — files: []. Текущие доступные файлы проекта: ${files.map(f => `${f.path}\n---\n${f.content}`).join('\n\n')}`;
-    try {
-      const requestBody={model:config.model,messages:[{role:'system',content:sys},...history],temperature:0.25};
-      let status,payload;
-      if(Capacitor.isNativePlatform()){
-        const response=await CapacitorHttp.post({url:modelUrl(),headers:{'Content-Type':'application/json',Authorization:`Bearer ${apiKey}`},data:requestBody,connectTimeout:15000,readTimeout:60000});
-        status=response.status;payload=typeof response.data==='string'?JSON.parse(response.data):response.data;
-      }else{
-        const response=await fetch(modelUrl(),{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${apiKey}`},body:JSON.stringify(requestBody)});
-        status=response.status;const text=await response.text();try{payload=JSON.parse(text)}catch{payload={error:{message:text.slice(0,220)}};}
+    const repoLabel = connectedRepo ? `${gh.owner}/${gh.repo}@${gh.branch || 'main'}` : 'локальный проект';
+    let requestMessages = [{ role: 'system', content: buildAgentSystemPrompt({ files: workingFiles, selectedFile, repoLabel }) }, ...history];
+    let useTools = true, toolRounds = 0, answer = '', finalPayload = null;
+    let toolProposals = [], rejectedProposals = [], agentActions = [], uiNeedsApproval = false;
+    const readPaths = new Set();
+    const uiSummaries = [];
+
+    async function executeAgentTool(name, rawArguments) {
+      let args = rawArguments;
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args); } catch { return { error: 'Аргументы инструмента должны быть корректным JSON.' }; }
       }
-      if(status<200||status>=300)throw providerHttpError(status,payload?.error?.message||payload?.message||'');
-      let answer = payload.choices?.[0]?.message?.content || '';
-      answer = answer.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-      if (!answer.trim()) throw new Error('API вернул пустой ответ; проверьте доступность выбранной модели');
-      setApiStatus({state:'verified',message:`Последний запрос выполнен · ${payload.model || config.model}`});
-      let parsed; try { parsed = JSON.parse(answer); } catch { parsed = { message: answer, files: [] }; }
-      const proposals = Array.isArray(parsed.files) ? parsed.files.filter(f => typeof f.path === 'string' && typeof f.content === 'string' && !f.path.includes('..') && !f.path.startsWith('/')).slice(0, 8) : [];
-      const proposed = { message: parsed.message || 'Подготовил изменения.', files: proposals };
-      setMessages([...next, { role: 'assistant', text: proposed.message, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }), files: proposals.map(f => f.path) }]);
-      if (proposals.length) { setPending(proposed); setSelectedFile(proposals[0].path); }
+      if (!args || typeof args !== 'object' || Array.isArray(args)) args = {};
+      if (name === 'list_project_files') {
+        agentActions.push(`Проверен список файлов (${workingFiles.length})`);
+        return { files: workingFiles.map(file => ({ path: file.path, characters: file.content.length })), selectedFile };
+      }
+      if (name === 'read_project_file') {
+        const path = normalizeProjectPath(args.path);
+        const file = path && workingFiles.find(item => item.path === path);
+        if (!file) return { error: 'Файл не найден в текущем загруженном проекте. Сначала вызови list_project_files.' };
+        readPaths.add(path);
+        agentActions.push(`Прочитан файл: ${path}`);
+        const limit = 60_000;
+        return { path, content: file.content.slice(0, limit), truncated: file.content.length > limit, totalCharacters: file.content.length };
+      }
+      if (name === 'propose_file_changes') {
+        const validation = validateAgentFiles(args.files);
+        rejectedProposals.push(...validation.rejected);
+        if (!validation.files.length) return { error: validation.rejected.join('; ') || 'Нет допустимых изменений.' };
+        toolProposals = mergeFilesByPath(toolProposals, validation.files);
+        agentActions.push(`Подготовлены изменения: ${validation.files.map(file => file.path).join(', ')}`);
+        return { accepted: validation.files.map(file => file.path), requiresUserReview: true, rejected: validation.rejected };
+      }
+      if (name === 'update_builder_ui') {
+        const result = requestBuilderUiActions(args, workingFiles);
+        uiNeedsApproval ||= result.pending;
+        uiSummaries.push(...result.summaries);
+        agentActions.push(...result.summaries.map(summary => result.pending ? `Ожидает подтверждения: ${summary}` : summary));
+        return { status: result.pending ? 'awaiting_user_confirmation' : 'applied', actions: result.actions, supportedActions: ['theme.accent', 'theme.density', 'theme.fontScale', 'widgets', 'removeWidgets', 'updateWidgets', 'panel', 'selectedFile', 'notification'] };
+      }
+      return { error: `Неизвестный инструмент: ${name}` };
+    }
+
+    if (explicitUiRequest) {
+      const explicitResult = requestBuilderUiActions(explicitUiRequest, workingFiles);
+      uiNeedsApproval ||= explicitResult.pending;
+      uiSummaries.push(...explicitResult.summaries);
+      agentActions.push(...explicitResult.summaries.map(summary => explicitResult.pending ? `Ожидает подтверждения: ${summary}` : summary));
+    }
+
+    try {
+      while (true) {
+        const requestBody = {
+          model: config.model,
+          messages: requestMessages,
+          temperature: 0.25,
+          ...(useTools ? { tools: AGENT_TOOLS, tool_choice: 'auto' } : {}),
+        };
+        let result;
+        try {
+          result = await requestJson(modelUrl(), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+            body: requestBody,
+            connectTimeout: 15000,
+            readTimeout: 60000,
+          });
+          if (result.status < 200 || result.status >= 300) {
+            throw providerHttpError(result.status, result.payload?.error?.message || result.payload?.message || '');
+          }
+        } catch (error) {
+          if (useTools && supportsAgentToolsError(error)) {
+            useTools = false;
+            requestMessages = [{ role: 'system', content: buildAgentSystemPrompt({ files: workingFiles, selectedFile, repoLabel, includeFileContents: true }) }, ...history];
+            continue;
+          }
+          throw error;
+        }
+
+        const assistantMessage = result.payload?.choices?.[0]?.message;
+        if (!assistantMessage) {
+          const detail = result.payload?.error?.message || 'API не вернул сообщение модели';
+          if (useTools && supportsAgentToolsError({ status: 400, message: detail })) {
+            useTools = false;
+            requestMessages = [{ role: 'system', content: buildAgentSystemPrompt({ files: workingFiles, selectedFile, repoLabel, includeFileContents: true }) }, ...history];
+            continue;
+          }
+          throw new Error(detail);
+        }
+        finalPayload = result.payload;
+        const legacyCall = assistantMessage.function_call;
+        const calls = Array.isArray(assistantMessage.tool_calls) ? assistantMessage.tool_calls : (legacyCall ? [{ id: `legacy-${toolRounds}`, function: legacyCall }] : []);
+        if (calls.length) {
+          if (toolRounds >= 6) throw new Error('Агент сделал слишком много шагов подряд. Уточните задачу и попробуйте ещё раз.');
+          toolRounds += 1;
+          const normalizedCalls = calls.map((call, index) => ({ ...call, id: call.id || `agent-call-${toolRounds}-${index}` }));
+          requestMessages.push({ role: 'assistant', content: assistantMessage.content || null, tool_calls: normalizedCalls });
+          for (const [index, call] of normalizedCalls.entries()) {
+            const fn = call.function || {};
+            const output = index < 8 ? await executeAgentTool(fn.name, fn.arguments) : { error: 'За один шаг можно выполнить не более восьми действий.' };
+            requestMessages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(output) });
+          }
+          continue;
+        }
+        answer = typeof assistantMessage.content === 'string'
+          ? assistantMessage.content
+          : Array.isArray(assistantMessage.content)
+            ? assistantMessage.content.map(part => part?.text || '').join('\n')
+            : '';
+        break;
+      }
+
+      const parsed = parseAgentResponse(answer);
+      if (!parsed.message && !parsed.files.length && !parsed.ui && !toolProposals.length && !agentActions.length) {
+        throw new Error('API вернул пустой ответ; проверьте доступность выбранной модели');
+      }
+      const validation = validateAgentFiles(parsed.files);
+      rejectedProposals.push(...validation.rejected);
+      const newProposals = mergeFilesByPath(toolProposals, validation.files);
+      const proposals = mergeFilesByPath(previousPending?.files || [], newProposals);
+      const uiResult = parsed.ui ? requestBuilderUiActions(parsed.ui, workingFiles) : { summaries: [], pending: false };
+      uiNeedsApproval ||= uiResult.pending;
+      uiSummaries.push(...uiResult.summaries);
+      agentActions.push(...uiResult.summaries.map(summary => uiResult.pending ? `Ожидает подтверждения: ${summary}` : summary));
+      const inferredUi = uiSummaries.length ? null : inferBuilderUiActions(prompt);
+      if (inferredUi) {
+        const inferredResult = requestBuilderUiActions(inferredUi, workingFiles);
+        uiNeedsApproval ||= inferredResult.pending;
+        uiSummaries.push(...inferredResult.summaries);
+        agentActions.push(...inferredResult.summaries.map(summary => inferredResult.pending ? `Ожидает подтверждения: ${summary}` : summary));
+      }
+      const uniqueActions = [...new Set(agentActions)];
+      const fallbackMessage = newProposals.length
+        ? `Подготовил изменения в ${newProposals.length} файл(а). Проверьте их перед сохранением.`
+        : uiNeedsApproval
+          ? `Запросил изменение интерфейса: ${[...new Set(uiSummaries)].slice(0, 3).join(' · ')}`
+          : uiSummaries.length
+            ? `Готово: ${[...new Set(uiSummaries)].slice(0, 3).join(' · ')}`
+            : readPaths.size
+              ? `Проверил проект: ${[...readPaths].join(', ')}.`
+              : 'Готово.';
+      const expectsFileChange = !explicitUiRequest && /(?:измени|добавь|исправь|создай|удали|перепиши|обнови|переделай|внеси правк|change|add|fix|create|edit)/i.test(prompt);
+      const missingProposalNotice = expectsFileChange && !newProposals.length && !uiSummaries.length
+        ? '\n\nИзменения не применены: модель не вернула файл для проверки, поэтому кнопка подтверждения не создана. Уточните путь файла или проверьте поддержку function calling/JSON у провайдера.'
+        : '';
+      const responseText = [parsed.message || fallbackMessage, uiNeedsApproval ? '\n\nИзменение пока не применено — подтвердите или отклоните его в панели ниже.' : '', missingProposalNotice, rejectedProposals.length ? `\n\nНекоторые изменения отклонены проверкой безопасности: ${rejectedProposals.join('; ')}` : ''].join('');
+      const time = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+      setApiStatus({state:'verified',message:`Последний запрос выполнен · ${finalPayload?.model || config.model}`});
+      setMessages([...next, { role: 'assistant', text: responseText, time, files: newProposals.map(file => file.path), agentActions: uniqueActions }]);
+      if (newProposals.length) {
+        setPending({ message: parsed.message || 'Подготовил изменения.', files: proposals });
+        setSelectedFile(newProposals[0].path);
+      }
     } catch (e) {
       setApiStatus({state:'error',title:e.title||'Ошибка соединения',message:e.message});
-      setMessages([...next, { role: 'assistant', text: `Не удалось связаться с моделью: ${e.message}. Проверьте ключ, адрес API и подключение.`, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }), error: true }]);
+      setMessages([...next, { role: 'assistant', text: `Не удалось выполнить запрос агента: ${e.message}. Проверьте ключ, адрес API и подключение.`, time: new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }), error: true }]);
     } finally { setBusy(false); }
+  }
+  async function refreshProjectPreview(projectFiles, repoConfig = {}, projectAssets = previewAssets) {
+    const buildId = ++previewBuildId.current;
+    setPreviewHtml('');
+    const rootIndex = projectFiles.find(file => file.path.toLowerCase() === 'index.html');
+    if (!rootIndex) {
+      setPreviewMode('missing');
+      setPreviewMessage('В загруженных файлах проекта не найден корневой index.html.');
+      return;
+    }
+    const indexDocument = new DOMParser().parseFromString(rootIndex.content, 'text/html');
+    const hasModuleEntry = indexDocument.querySelector('script[type="module"]');
+    if (hasModuleEntry) {
+      setPreviewMode('building');
+      setPreviewMessage('Собираю React/Vite-модули из текущих файлов проекта…');
+      try {
+        const built = await buildLiveProjectPreview(rootIndex.content, projectFiles, { version: appVersion, assets: projectAssets });
+        if (buildId !== previewBuildId.current) return;
+        setPreviewHtml(built.html);
+        setPreviewMode('live');
+        setPreviewMessage(`Live preview из локальных файлов · ${built.entry}`);
+      } catch (error) {
+        if (buildId !== previewBuildId.current) return;
+        setPreviewMode('error');
+        setPreviewMessage(`Не удалось собрать локальный предпросмотр: ${String(error?.message || error).slice(0, 280)}`);
+      }
+      return;
+    }
+    try {
+      const result = buildStaticPreview(rootIndex.content, projectFiles, repoConfig.owner || '', repoConfig.repo || '', repoConfig.branch || 'main', projectAssets);
+      if (buildId !== previewBuildId.current) return;
+      if (result.ok) {
+        setPreviewHtml(result.html);
+        setPreviewMode('static');
+        setPreviewMessage('Локальный предпросмотр index.html из текущих файлов');
+      } else {
+        setPreviewMode('error');
+        setPreviewMessage(result.reason);
+      }
+    } catch (error) {
+      if (buildId !== previewBuildId.current) return;
+      setPreviewMode('error');
+      setPreviewMessage(`Не удалось подготовить предпросмотр: ${String(error?.message || error).slice(0, 280)}`);
+    }
   }
   async function loadRepo(repoConfig=gh, openFiles=true) {
     if (!githubToken || !repoConfig.owner || !repoConfig.repo) { setShowSettings(true); setShowGithub(true); return; }
-    setBusy(true); setPreviewUrl(''); setPreviewHtml(''); setPreviewMode('loading'); setPreviewMessage(`Загружаю ${repoConfig.owner}/${repoConfig.repo} из GitHub…`);
+    previewBuildId.current += 1; setBusy(true); setPreviewHtml(''); setPreviewMode('loading'); setPreviewMessage(`Загружаю ${repoConfig.owner}/${repoConfig.repo} из GitHub…`);
     try {
       const headers = { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' };
       const base = `https://api.github.com/repos/${encodeURIComponent(repoConfig.owner)}/${encodeURIComponent(repoConfig.repo)}`;
-      const r = await fetch(`${base}/git/trees/${encodeURIComponent(repoConfig.branch || 'main')}?recursive=1`, { headers });
-      if (!r.ok) throw new Error(`GitHub API ${r.status}`);
-      const data = await r.json();
-      const list = (data.tree || []).filter(f => f.type === 'blob' && /\.(jsx?|tsx?|css|html|json|md|svg)$/.test(f.path)).slice(0, 40);
-      const loaded = await Promise.all(list.map(async f => { const response = await fetch(`${base}/contents/${f.path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(repoConfig.branch || 'main')}`, { headers }); if (!response.ok) return null; const blob = await response.json(); return { path: f.path, content: new TextDecoder().decode(Uint8Array.from(atob(blob.content.replace(/\n/g, '')), c => c.charCodeAt(0))) }; }));
-      const projectFiles = loaded.filter(Boolean); if (!projectFiles.length) throw new Error('Не удалось загрузить текстовые файлы репозитория');
-      let deployedUrl = '';
-      try { const pages = await fetch(`${base}/pages`, { headers }); if (pages.ok) deployedUrl = (await pages.json()).html_url || ''; } catch {}
-      const rootIndex = projectFiles.find(f => f.path.toLowerCase() === 'index.html');
-      setFiles(projectFiles); setSelectedFile(projectFiles[0].path);
-      if (deployedUrl) { setPreviewUrl(deployedUrl); setPreviewMode('deployed'); setPreviewMessage('Опубликованная GitHub Pages версия репозитория'); }
-      else if (rootIndex) {
-        setPreviewUrl('');
-        const result = buildStaticPreview(rootIndex.content, projectFiles, repoConfig.owner, repoConfig.repo, repoConfig.branch || 'main');
-        if (result.ok) { setPreviewHtml(result.html); setPreviewMode('static'); setPreviewMessage('Предпросмотр index.html из выбранного репозитория'); }
-        else { setPreviewHtml(''); setPreviewMode('build-required'); setPreviewMessage(result.reason); }
-      } else { setPreviewUrl(''); setPreviewHtml(''); setPreviewMode('missing'); setPreviewMessage('В корне репозитория не найден index.html. Для React/Vite-проекта сначала нужна сборка.'); }
+      const treeResponse = await requestJson(`${base}/git/trees/${encodeURIComponent(repoConfig.branch || 'main')}?recursive=1`, { headers });
+      if (treeResponse.status < 200 || treeResponse.status >= 300) throw new Error(`GitHub API ${treeResponse.status}`);
+      const list = (treeResponse.payload.tree || [])
+        .filter(file => file.type === 'blob' && /\.(?:[cm]?[jt]sx?|css|html|json|md|svg|txt|xml|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot)$/i.test(file.path) && !/(?:package-lock|pnpm-lock|yarn\.lock)\./i.test(file.path))
+        .sort((left, right) => {
+          const rank = path => path === 'index.html' ? 0 : path === 'package.json' ? 1 : path.startsWith('src/') ? 2 : 3;
+          return rank(left.path) - rank(right.path) || left.path.localeCompare(right.path);
+        })
+        .slice(0, 100);
+      const loaded = await Promise.all(list.map(async file => {
+        const response = await requestJson(`${base}/contents/${file.path.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(repoConfig.branch || 'main')}`, { headers });
+        if (response.status < 200 || response.status >= 300) return null;
+        const blob = response.payload;
+        if (typeof blob.content !== 'string' || blob.encoding !== 'base64') return null;
+        const base64 = blob.content.replace(/\n/g, '');
+        const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
+        const assetMime = {
+          '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+          '.webp': 'image/webp', '.avif': 'image/avif', '.ico': 'image/x-icon', '.woff': 'font/woff',
+          '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.eot': 'application/vnd.ms-fontobject',
+        }[extension];
+        if (assetMime) return { previewAsset: true, path: file.path, dataUrl: `data:${assetMime};base64,${base64}` };
+        const bytes = Uint8Array.from(atob(base64), character => character.charCodeAt(0));
+        return { path: file.path, content: new TextDecoder().decode(bytes) };
+      }));
+      const loadedFiles = loaded.filter(Boolean);
+      const projectFiles = loadedFiles.filter(file => !file.previewAsset);
+      const projectAssets = [];
+      let previewAssetBytes = 0;
+      for (const asset of loadedFiles.filter(file => file.previewAsset)) {
+        const assetBytes = Math.ceil((asset.dataUrl.length - asset.dataUrl.indexOf(',') - 1) * 0.75);
+        if (projectAssets.length >= 40 || assetBytes > 4_000_000 || previewAssetBytes + assetBytes > 10_000_000) continue;
+        projectAssets.push(asset);
+        previewAssetBytes += assetBytes;
+      }
+      if (!projectFiles.length) throw new Error('Не удалось загрузить текстовые файлы репозитория');
+      setFiles(projectFiles); setPreviewAssets(projectAssets); setSelectedFile(projectFiles[0].path);
+      void refreshProjectPreview(projectFiles, repoConfig, projectAssets);
       setToast(`Загружено ${projectFiles.length} файлов проекта`); if (openFiles) setMobilePanel('files');
     } catch (e) { setPreviewMode('error'); setPreviewMessage(`Не удалось загрузить выбранный репозиторий: ${e.message}. Проверьте доступ и попробуйте ещё раз.`); setToast(`GitHub: ${e.message}`); } finally { setBusy(false); }
+  }
+  function saveLocalChanges() {
+    if (!pending?.files?.length) return;
+    const changes = pending.files;
+    const nextFiles = mergeFilesByPath(files, changes);
+    setFiles(nextFiles);
+    setSelectedFile(changes[0].path);
+    setPending(null); setShowReview(false);
+    let persisted = true;
+    try { localStorage.setItem('sborka-local-files', JSON.stringify(nextFiles)); } catch { persisted = false; }
+    void refreshProjectPreview(nextFiles);
+    setToast(persisted ? `Сохранено локально: ${changes.length} файл(а); предпросмотр обновляется` : 'Изменения применены до закрытия приложения, но память устройства заполнена — локально сохранить их не удалось.');
   }
   async function publishChanges() {
     if (!pending?.files?.length || !githubToken || !connectedRepo) { setShowSettings(true); setShowGithub(true); return; }
@@ -274,19 +684,31 @@ function App() {
     try {
       const headers = { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json', 'X-GitHub-Api-Version': '2022-11-28' };
       const base = `https://api.github.com/repos/${encodeURIComponent(gh.owner)}/${encodeURIComponent(gh.repo)}`;
-      const branchRes = await fetch(`${base}/git/ref/heads/${encodeURIComponent(gh.branch)}`, { headers }); if (!branchRes.ok) throw new Error(`Не удалось прочитать ветку: ${branchRes.status}`);
-      const branch = await branchRes.json(); const commitRes = await fetch(`${base}/git/commits/${branch.object.sha}`, { headers }); if (!commitRes.ok) throw new Error('Не удалось получить HEAD коммит');
-      const latest = await commitRes.json(); const treeItems = [];
+      const branchRes = await requestJson(`${base}/git/ref/heads/${encodeURIComponent(gh.branch)}`, { headers });
+      if (branchRes.status < 200 || branchRes.status >= 300) throw new Error(`Не удалось прочитать ветку: ${branchRes.status}`);
+      const branch = branchRes.payload;
+      const commitRes = await requestJson(`${base}/git/commits/${branch.object.sha}`, { headers });
+      if (commitRes.status < 200 || commitRes.status >= 300) throw new Error('Не удалось получить HEAD коммит');
+      const latest = commitRes.payload;
+      const treeItems = [];
       for (const file of pending.files) {
-        const safePath = file.path.replace(/^\.\//, ''); if (safePath.includes('..') || safePath.startsWith('/')) throw new Error('Некорректный путь к файлу');
-        const blobRes = await fetch(`${base}/git/blobs`, { method: 'POST', headers, body: JSON.stringify({ content: file.content, encoding: 'utf-8' }) }); if (!blobRes.ok) throw new Error(`Не удалось подготовить ${safePath}`);
-        const blob = await blobRes.json(); treeItems.push({ path: safePath, mode: '100644', type: 'blob', sha: blob.sha });
+        const safePath = normalizeProjectPath(file.path);
+        if (!safePath) throw new Error(`Некорректный путь к файлу: ${file.path}`);
+        const blobRes = await requestJson(`${base}/git/blobs`, { method: 'POST', headers, body: { content: file.content, encoding: 'utf-8' } });
+        if (blobRes.status < 200 || blobRes.status >= 300) throw new Error(`Не удалось подготовить ${safePath}`);
+        treeItems.push({ path: safePath, mode: '100644', type: 'blob', sha: blobRes.payload.sha });
       }
-      const treeRes = await fetch(`${base}/git/trees`, { method: 'POST', headers, body: JSON.stringify({ base_tree: latest.tree.sha, tree: treeItems }) }); if (!treeRes.ok) throw new Error('Не удалось собрать git tree'); const tree = await treeRes.json();
-      const newCommitRes = await fetch(`${base}/git/commits`, { method: 'POST', headers, body: JSON.stringify({ message: 'AI: update project from Sborka', tree: tree.sha, parents: [latest.sha] }) }); if (!newCommitRes.ok) throw new Error('GitHub не создал коммит'); const newCommit = await newCommitRes.json();
-      const refRes = await fetch(`${base}/git/refs/heads/${encodeURIComponent(gh.branch)}`, { method: 'PATCH', headers, body: JSON.stringify({ sha: newCommit.sha }) }); if (!refRes.ok) throw new Error(`Коммит создан, но ветка не обновлена (${refRes.status})`);
-      setFiles(prev => { const map = new Map(prev.map(f => [f.path, f])); pending.files.forEach(f => map.set(f.path, f)); return [...map.values()]; });
-      setPending(null); setShowReview(false); setToast('Изменения опубликованы в GitHub');
+      const treeRes = await requestJson(`${base}/git/trees`, { method: 'POST', headers, body: { base_tree: latest.tree.sha, tree: treeItems } });
+      if (treeRes.status < 200 || treeRes.status >= 300) throw new Error('Не удалось собрать git tree');
+      const newCommitRes = await requestJson(`${base}/git/commits`, { method: 'POST', headers, body: { message: 'AI: update project from Sborka', tree: treeRes.payload.sha, parents: [latest.sha] } });
+      if (newCommitRes.status < 200 || newCommitRes.status >= 300) throw new Error('GitHub не создал коммит');
+      const newCommit = newCommitRes.payload;
+      const refRes = await requestJson(`${base}/git/refs/heads/${encodeURIComponent(gh.branch)}`, { method: 'PATCH', headers, body: { sha: newCommit.sha } });
+      if (refRes.status < 200 || refRes.status >= 300) throw new Error(`Коммит создан, но ветка не обновлена (${refRes.status})`);
+      const publishedFiles = mergeFilesByPath(files, pending.files);
+      setFiles(publishedFiles);
+      void refreshProjectPreview(publishedFiles, { owner: gh.owner, repo: gh.repo, branch: gh.branch || 'main' });
+      setPending(null); setShowReview(false); setToast('Изменения опубликованы в GitHub; предпросмотр обновляется');
     } catch (e) { setToast(e.message); } finally { setBusy(false); }
   }
   const Sidebar = () => <aside className={`sidebar ${mobileMenu ? 'mobile-open' : ''}`}>
@@ -313,26 +735,28 @@ function App() {
         </section>
         <section className="conversation-panel"><div className="chat-head"><div><span className="ai-badge"><Sparkles size={14}/></span><div><h2>AI-конструктор</h2><p>Создаём вместе, публикуете вы</p></div></div><div className="chat-head-actions"><span className="model-tag" title={apiStatus.message}><span className={`model-dot ${apiStatus.state}`}/>{config.model}</span><button className="icon-btn" onClick={()=>setShowSettings(true)} title="Настройки модели"><MoreHorizontal size={18}/></button></div></div>
           <div className="messages" id="messages">
-            {chatMessages.length===0 && <div className="welcome"><div className="welcome-orbit"><span/><Sparkles size={19}/></div><span className="eyebrow">ВАША ИДЕЯ. ВАШ КОД.</span><h1>Что будем<br/><em>создавать?</em></h1><p>Расскажите об изменении — я предложу код, покажу его на проверку и помогу опубликовать в GitHub.</p><div className="suggestions"><button onClick={()=>sendMessage('Добавь на главную страницу блок с тремя преимуществами продукта')}><Sparkles size={14}/> Добавить блок возможностей <ArrowRight size={13}/></button><button onClick={()=>sendMessage('Сделай дизайн страницы современным и адаптивным для телефона')}><Zap size={14}/> Улучшить мобильную версию <ArrowRight size={13}/></button></div><div className="trust-note"><LockKeyhole size={13}/> Изменения не попадут в GitHub без вашего подтверждения</div></div>}
-            {chatMessages.map((m,i)=><div className={`message ${m.role} ${m.error?'error':''}`} key={i}><div className="message-icon">{m.role==='assistant'?<Sparkles size={14}/>:<span>С</span>}</div><div className="message-content"><div className="message-meta"><b>{m.role==='assistant'?'Сборка AI':'Вы'}</b><span>{m.time}</span></div><p>{m.text}</p>{m.files?.length>0&&<div className="changed-card"><div className="changed-title"><span><FileCode2 size={14}/> Изменения готовы</span><small>{m.files.length} файла</small></div>{m.files.map(f=><button key={f} className="changed-file" onClick={()=>{setSelectedFile(f);setMobilePanel('files')}}>{iconFor(f.split('/').at(-1))}<span>{f}</span><span className="diff-count">+{pending?.files?.find(x=>x.path===f)?.content?.split('\n').length || 12}</span></button>)}<div className="review-hint"><ShieldCheck size={13}/> Проверьте код перед публикацией</div></div>}{m.error&&<button className="retry-button" onClick={()=>sendMessage('Повтори последнее действие')}>Повторить</button>}</div></div>)}
+            <BuilderWidgetSlot widgets={builderUi.widgets} slot="chat-messages-top"/>
+            {chatMessages.length===0 && <div className="welcome"><div className="welcome-orbit"><span/><Sparkles size={19}/></div><span className="eyebrow">ВАША ИДЕЯ. ВАШ КОД.</span><h1>Что будем<br/><em>создавать?</em></h1><p>Попросите прочитать файл проекта, подготовить код на проверку или изменить акцент и открыть нужную вкладку приложения.</p><div className="suggestions"><button onClick={()=>sendMessage('Добавь на главную страницу блок с тремя преимуществами продукта')}><Sparkles size={14}/> Добавить блок возможностей <ArrowRight size={13}/></button><button onClick={()=>sendMessage('Сделай дизайн страницы современным и адаптивным для телефона')}><Zap size={14}/> Улучшить мобильную версию <ArrowRight size={13}/></button></div><div className="trust-note"><LockKeyhole size={13}/> Изменения не попадут в GitHub без вашего подтверждения</div></div>}
+            {chatMessages.map((m,i)=><div className={`message ${m.role} ${m.error?'error':''}`} key={i}><div className="message-icon">{m.role==='assistant'?<Sparkles size={14}/>:<span>С</span>}</div><div className="message-content"><div className="message-meta"><b>{m.role==='assistant'?'Сборка AI':'Вы'}</b><span>{m.time}</span></div><p>{m.text}</p>{m.files?.length>0&&<div className="changed-card"><div className="changed-title"><span><FileCode2 size={14}/> Изменения готовы</span><small>{m.files.length} файла</small></div>{m.files.map(f=><button key={f} className="changed-file" onClick={()=>{setSelectedFile(f);setMobilePanel('files')}}>{iconFor(f.split('/').at(-1))}<span>{f}</span><span className="diff-count">+{pending?.files?.find(x=>x.path===f)?.content?.split('\n').length || 12}</span></button>)}<div className="review-hint"><ShieldCheck size={13}/> Проверьте код перед публикацией</div></div>}{m.agentActions?.length>0&&<div className="agent-action-log"><b><Check size={12}/> Действия агента</b>{m.agentActions.slice(0,4).map((action,index)=><span key={`${index}-${action}`}>{action}</span>)}</div>}{m.error&&<button className="retry-button" onClick={()=>sendMessage('Повтори последнее действие')}>Повторить</button>}</div></div>)}
             {busy&&<div className="message assistant"><div className="message-icon"><Sparkles size={14}/></div><div className="thinking"><span className="thinking-dots"><i/><i/><i/></span><span>Анализирую проект и готовлю решение…</span></div></div>}
             <div className="bottom-anchor"/>
           </div>
-          <div className="composer-wrap"><div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder="Опишите, что хотите изменить…" rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast('Вводите запрос обычным языком — AI подготовит код')}><Plus size={16}/></button><span className="safe-label"><LockKeyhole size={12}/> Безопасный режим</span></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">AI может ошибаться. Проверяйте предлагаемый код перед публикацией.</div></div>
+          <div className="composer-wrap"><BuilderWidgetSlot widgets={builderUi.widgets} slot="composer-above"/><div className="composer"><textarea value={message} onChange={e=>setMessage(e.target.value)} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendMessage()}}} placeholder="Опишите, что хотите изменить…" rows="1"/><div className="composer-tools"><div className="composer-left"><button className="tool-button" onClick={()=>setToast('Вводите запрос обычным языком — AI подготовит код')}><Plus size={16}/></button><span className="safe-label"><LockKeyhole size={12}/> Безопасный режим</span></div><div className="composer-right"><span className="enter-hint">Enter ↵</span><button className="send-button" onClick={()=>sendMessage()} disabled={!message.trim()||busy}><ArrowUp size={17}/></button></div></div></div><div className="composer-caption">AI может ошибаться. Проверяйте предлагаемый код перед публикацией.</div></div>
         </section>
-        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools"><button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={()=>loadRepo()} title="Обновить из GitHub"><LoaderCircle size={15}/></button><button className="icon-btn" onClick={()=>previewUrl&&window.open(previewUrl,'_blank','noopener,noreferrer')} disabled={!previewUrl} title="Открыть опубликованную версию"><ExternalLink size={14}/></button></div></div>
-          <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/>{previewUrl?previewUrl.replace(/^https?:\/\//,''):previewMode==='sample'?'Локальный index.html':connectedRepo?`${gh.owner}/${gh.repo}/index.html`:'Репозиторий не загружен'}</div><MoreHorizontal size={15}/></div><div className={`browser-content ${previewHtml||previewUrl?'has-preview':'empty-preview'}`}>{previewUrl?<iframe className="live-preview-frame" src={previewUrl} title="Опубликованный предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:previewHtml?<iframe className="live-preview-frame" srcDoc={previewHtml} title="HTML предпросмотр проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:<div className="preview-empty"><div className="preview-empty-icon"><Code2 size={20}/></div><h3>{previewMode==='build-required'?'Нужна сборка проекта':previewMode==='loading'?'Загружаю репозиторий…':previewMode==='error'?'Не удалось загрузить проект':'Предпросмотр пока недоступен'}</h3><p>{previewMessage}</p>{connectedRepo&&previewMode!=='loading'&&<button onClick={loadRepo}><Cloud size={14}/> Проверить репозиторий</button>}</div>}</div></div>
-          <div className="preview-foot"><span><span className={['build-required','missing','error'].includes(previewMode)?'amber-dot':'green-dot'}/>{previewMode==='deployed'?'Опубликовано · GitHub Pages':previewMode==='static'?'index.html из репозитория':previewMode==='sample'?'Пример проекта':previewMode==='build-required'?'Требуется сборка':previewMode==='missing'?'Нет index.html':previewMode==='loading'?'Загрузка…':previewMode==='error'?'Ошибка загрузки':'Предпросмотр'}</span><button onClick={()=>connectedRepo&&setMobilePanel('files')}><GitBranch size={13}/> {gh.branch || 'main'}</button></div>
+        <section className="preview-panel"><div className="preview-head"><div className="preview-heading"><div className="preview-icon"><Eye size={14}/></div><div><h3>Предпросмотр проекта</h3><span>{previewMessage}</span></div></div><div className="preview-tools"><button className="device-button active" title="Предпросмотр"><div className="monitor-icon"/></button><button className="icon-btn" onClick={()=>connectedRepo?loadRepo():refreshProjectPreview(files)} title="Пересобрать предпросмотр текущих файлов"><RefreshCw size={15}/></button></div></div>
+          <div className="preview-browser"><div className="browser-top"><div className="window-dots"><i/><i/><i/></div><div className="browser-url"><LockKeyhole size={10}/>{previewMode==='live'?`Локальный bundle · ${connectedRepo?`${gh.owner}/${gh.repo}`:'проект'}`:previewMode==='building'?'Сборка локального предпросмотра…':connectedRepo?`${gh.owner}/${gh.repo} · текущие файлы`:'Локальный проект · текущие файлы'}</div><MoreHorizontal size={15}/></div><div className={`browser-content ${previewHtml?'has-preview':'empty-preview'}`}>{previewHtml?<iframe className="live-preview-frame" srcDoc={previewHtml} title="Live preview из текущих файлов проекта" sandbox="allow-scripts" referrerPolicy="no-referrer"/>:<div className="preview-empty"><div className="preview-empty-icon">{previewMode==='building'?<LoaderCircle className="spin" size={20}/>:<Code2 size={20}/>}</div><h3>{previewMode==='building'?'Собираю live preview…':previewMode==='error'?'Не удалось подготовить предпросмотр':previewMode==='missing'?'Нет index.html':'Предпросмотр пока недоступен'}</h3><p>{previewMessage}</p>{connectedRepo&&previewMode!=='loading'&&<button onClick={loadRepo}><Cloud size={14}/> Проверить репозиторий</button>}</div>}</div></div>
+          <div className="preview-foot"><span><span className={['missing','error'].includes(previewMode)?'amber-dot':'green-dot'}/>{previewMode==='live'?'Live preview · React/Vite':previewMode==='static'?'Live preview · HTML':previewMode==='sample'?'Пример проекта':previewMode==='building'||previewMode==='loading'?'Сборка…':previewMode==='missing'?'Нет index.html':previewMode==='error'?'Ошибка предпросмотра':'Live preview'}</span><button onClick={()=>connectedRepo&&setMobilePanel('files')}><GitBranch size={13}/> {gh.branch || 'main'}</button></div>
           <div className="activity-card"><div className="activity-title"><span><Activity size={14}/> Активность</span><button onClick={()=>setToast('Последние изменения проекта появятся здесь')}><MoreHorizontal size={17}/></button></div><div className="activity-empty"><div className="activity-symbol"><GitPullRequest size={16}/></div><p>Здесь появятся ваши изменения</p><small>Каждый одобренный коммит будет в истории</small></div></div>
           <div className="publish-card"><div className="publish-card-top"><span className="publish-icon"><Github size={15}/></span><span><b>Ваш код. Ваш репозиторий.</b><small>AI не публикует без вашего согласия</small></span></div><button className="publish-card-button" onClick={()=>connectedRepo ? loadRepo() : (setShowSettings(true), setShowGithub(true))}>{connectedRepo?'Синхронизировать проект':'Подключить GitHub'} <ArrowRight size={14}/></button></div>
         </section>
       </div>
-      {pending?.files?.length>0&&<div className="review-bar"><div className="review-bar-icon"><Sparkles size={15}/></div><div className="review-bar-text"><b>Есть изменения на проверку</b><span>{pending.files.length} файл{pending.files.length===1?'':'а'} · Не опубликовано</span></div><button className="review-button" onClick={()=>{setReviewPath(pending.files[0].path);setShowReview(true)}}><Eye size={14}/> Посмотреть</button><button className="discard-button" onClick={()=>{setPending(null);setToast('Предложение отклонено')}} title="Отклонить"><Trash2 size={15}/></button><button className="commit-button" disabled={busy} onClick={()=>{setReviewPath(pending.files[0].path);setShowReview(true)}}><Github size={14}/> Проверить и отправить</button></div>}
+      {pendingUi&&<div className="agent-ui-consent-bar"><div className="agent-ui-consent-icon"><Sparkles size={15}/></div><div className="agent-ui-consent-copy"><b>Агент просит изменить интерфейс</b><span>{summarizeUiActions(pendingUi).join(' · ') || 'Действие с интерфейсом'}</span></div><button className="agent-ui-approve" onClick={confirmPendingUiActions}><Check size={14}/> Подтвердить</button><button className="agent-ui-reject" onClick={rejectPendingUiActions}><X size={14}/> Отклонить</button></div>}
+      {pending?.files?.length>0&&<div className={`review-bar ${pendingUi?'with-ui-consent':''}`}><div className="review-bar-icon"><Sparkles size={15}/></div><div className="review-bar-text"><b>Есть изменения на проверку</b><span>{pending.files.length} файл{pending.files.length===1?'':'а'} · {connectedRepo?'Не опубликовано':'Ещё не сохранено'}</span></div><button className="review-button" onClick={()=>{setReviewPath(pending.files[0].path);setShowReview(true)}}><Eye size={14}/> Посмотреть</button><button className="discard-button" onClick={()=>{setPending(null);setToast('Предложение отклонено')}} title="Отклонить"><Trash2 size={15}/></button><button className="commit-button" disabled={busy} onClick={()=>{setReviewPath(pending.files[0].path);setShowReview(true)}}>{connectedRepo?<Github size={14}/>:<Check size={14}/>} {connectedRepo?'Проверить и отправить':'Проверить изменения'}</button></div>}
     </main>
-    {showReview&&pending&&<div className="modal-backdrop review-backdrop" onClick={()=>setShowReview(false)}><div className="review-modal" onClick={e=>e.stopPropagation()}><div className="review-modal-head"><div><span className="modal-icon"><ShieldCheck size={17}/></span><div><h2>Проверьте изменения</h2><p>Ничего не попадёт в GitHub, пока вы не подтвердите</p></div></div><button className="icon-btn" onClick={()=>setShowReview(false)}><X size={18}/></button></div><div className="review-file-tabs">{pending.files.map(f=><button key={f.path} className={reviewPath===f.path?'selected':''} onClick={()=>setReviewPath(f.path)}>{iconFor(f.path.split('/').at(-1))}{f.path}</button>)}</div>{(()=>{const change=pending.files.find(f=>f.path===reviewPath)||pending.files[0];const original=files.find(f=>f.path===change.path)?.content||'';return <div className="code-review"><div className="code-column"><div className="code-column-head"><span className="red-mark">−</span> ТЕКУЩАЯ ВЕРСИЯ <small>{original.split('\n').length} строк</small></div><pre>{original||'Новый файл — ещё не существует'}</pre></div><div className="code-column proposed"><div className="code-column-head"><span className="green-mark">+</span> ПРЕДЛОЖЕНО AI <small>можно редактировать</small></div><textarea spellCheck="false" value={change.content} onChange={e=>setPending(p=>({...p,files:p.files.map(f=>f.path===change.path?{...f,content:e.target.value}:f)}))}/></div></div>})()}<div className="review-modal-footer"><span><LockKeyhole size={13}/> Проверьте изменения перед публикацией</span><div><button className="reject-review" onClick={()=>{setPending(null);setShowReview(false);setToast('Предложение отклонено')}}>Отклонить</button><button className="commit-button" disabled={busy} onClick={publishChanges}><Github size={14}/>{busy?'Публикую…':'Опубликовать в GitHub'}</button></div></div></div></div>}
+    {showReview&&pending&&<div className="modal-backdrop review-backdrop" onClick={()=>setShowReview(false)}><div className="review-modal" onClick={e=>e.stopPropagation()}><div className="review-modal-head"><div><span className="modal-icon"><ShieldCheck size={17}/></span><div><h2>Проверьте изменения</h2><p>{connectedRepo?'Ничего не попадёт в GitHub, пока вы не подтвердите':'Изменения сохранятся в локальном проекте только после вашего подтверждения'}</p></div></div><button className="icon-btn" onClick={()=>setShowReview(false)}><X size={18}/></button></div><div className="review-file-tabs">{pending.files.map(f=><button key={f.path} className={reviewPath===f.path?'selected':''} onClick={()=>setReviewPath(f.path)}>{iconFor(f.path.split('/').at(-1))}{f.path}</button>)}</div>{(()=>{const change=pending.files.find(f=>f.path===reviewPath)||pending.files[0];const original=files.find(f=>f.path===change.path)?.content||'';return <div className="code-review"><div className="code-column"><div className="code-column-head"><span className="red-mark">−</span> ТЕКУЩАЯ ВЕРСИЯ <small>{original.split('\n').length} строк</small></div><pre>{original||'Новый файл — ещё не существует'}</pre></div><div className="code-column proposed"><div className="code-column-head"><span className="green-mark">+</span> ПРЕДЛОЖЕНО AI <small>можно редактировать</small></div><textarea spellCheck="false" value={change.content} onChange={e=>setPending(p=>({...p,files:p.files.map(f=>f.path===change.path?{...f,content:e.target.value}:f)}))}/></div></div>})()}<div className="review-modal-footer"><span><LockKeyhole size={13}/> {connectedRepo?'Проверьте изменения перед публикацией':'Проверьте изменения перед сохранением'}</span><div><button className="reject-review" onClick={()=>{setPending(null);setShowReview(false);setToast('Предложение отклонено')}}>Отклонить</button><button className="commit-button" disabled={busy} onClick={()=>connectedRepo?(githubToken?publishChanges():(setShowReview(false),setShowSettings(true),setShowGithub(true))):saveLocalChanges()}>{connectedRepo?<Github size={14}/>:<Check size={14}/>} {busy?'Сохраняю…':connectedRepo?(githubToken?'Опубликовать в GitHub':'Подключить GitHub'):'Сохранить локально'}</button></div></div></div></div>}
     {showSettings&&<div className="modal-backdrop" onClick={()=>{setShowSettings(false);setShowApi(false);setShowGithub(false)}}><div className="settings-modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="modal-icon"><Settings2 size={17}/></span><div><h2>Настройки проекта</h2><p>Подключите AI и GitHub</p></div></div><button className="icon-btn" onClick={()=>{setShowSettings(false);setShowApi(false);setShowGithub(false)}}><X size={18}/></button></div>
       <div className="settings-tabs"><button className={!showGithub?'selected':''} onClick={()=>{setShowGithub(false);setShowApi(true)}}><Bot size={15}/> AI-модель</button><button className={showGithub?'selected':''} onClick={()=>{setShowGithub(true);setShowApi(false)}}><Github size={15}/> GitHub</button></div>
-      {!showGithub?<div className="modal-body"><div className="field-label">Провайдер модели</div><select value={config.provider} onChange={e=>{invalidateApiStatus(true);const v=e.target.value;setConfig(v==='Lachuga'?{provider:v,baseUrl:'https://lachuga.shop/api/llm/v1',model:''}:v==='DeepSeek'?{provider:v,baseUrl:'https://api.deepseek.com',model:'deepseek-chat'}:v==='OpenAI'?{provider:v,baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini'}:{provider:v,baseUrl:'',model:''})}}><option>Lachuga</option><option>DeepSeek</option><option>OpenAI</option><option>OpenAI-совместимый API</option></select><div className="field-label">Адрес API</div><input value={config.baseUrl} placeholder="https://api.example.com/v1" onChange={e=>{invalidateApiStatus(true);setConfig({...config,baseUrl:e.target.value})}}/><div className="field-label">ID модели / версия</div><div className="model-input-row"><input list="provider-model-catalog" value={config.model} placeholder="Загрузите список или введите ID" onChange={e=>{invalidateApiStatus();setConfig({...config,model:e.target.value})}}/><button onClick={loadAvailableModels} disabled={modelListStatus.state==='loading'}>{modelListStatus.state==='loading'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Список моделей</button></div><datalist id="provider-model-catalog">{modelCatalog.map(id=><option key={id} value={id}/>)}</datalist><div className={`model-list-status ${modelListStatus.state}`}>{modelListStatus.message}</div><div className="field-label">API-ключ</div><div className="secret-input"><input type={showApiKey?'text':'password'} value={apiKey} placeholder="Вставьте ключ провайдера" onChange={e=>handleApiKeyChange(e.target.value)}/><button onClick={()=>setShowApiKey(!showApiKey)}>{showApiKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div><div className={`api-status-card ${apiStatus.state}`}><span className="api-status-indicator"/><span className="api-status-copy"><b>{apiStatus.state==='verified'?(apiStatus.title||'Подключение подтверждено'):apiStatus.state==='checking'?(apiStatus.title||'Проверка подключения…'):apiStatus.state==='error'?(apiStatus.title||'Ошибка подключения'):(apiStatus.title||'Подключение не проверено')}</b><small>{apiStatus.message}</small></span><button className="api-test-button" onClick={testApiConnection} disabled={apiStatus.state==='checking'}>{apiStatus.state==='checking'?<LoaderCircle className="spin" size={14}/>:<RefreshCw size={14}/>} Проверить ключ</button></div><div className="api-test-disclaimer">Проверка ключа выполняет только GET /models и не отправляет запрос на генерацию; доступ к чату проверяется первым реальным сообщением.</div><div className="security-notice"><LockKeyhole size={15}/><span><b>Ключ хранится только на устройстве</b><small>Статус станет подтверждённым только после успешного ответа API. Ключ не отправляется в GitHub.</small></span></div></div>:<div className="modal-body">{!githubToken?<><div className="github-oauth-card"><div className="github-big"><Github size={25}/></div><div><b>Войти через GitHub</b><p>Откроется официальный GitHub. Подтвердите вход — приложение само получит список ваших репозиториев.</p></div><button className="github-login-button" onClick={startGithubLogin} disabled={authBusy||!!deviceSession}>{authBusy?<LoaderCircle className="spin" size={17}/>:<Github size={17}/>} {deviceSession?'Ожидаем подтверждения…':'Продолжить с GitHub'} <ArrowRight size={15}/></button></div>{deviceSession&&<div className="github-device-code"><span>Введите этот одноразовый код на GitHub</span><strong>{deviceSession.userCode}</strong><a href={deviceSession.verificationUri} target="_blank" rel="noreferrer" onClick={e=>{e.preventDefault();Browser.open({url:deviceSession.verificationUri})}}>Открыть страницу подтверждения <ExternalLink size={13}/></a><small>После подтверждения вернитесь сюда — вход завершится автоматически.</small></div>}{!githubClientId&&<div className="security-notice amber"><ShieldCheck size={15}/><span><b>Нужно один раз включить OAuth для приложения</b><small>Нужен GitHub OAuth App с включённым Device Flow. Пользователю не нужно копировать токены.</small></span></div>}</>:<><div className="github-connected"><div className="connected-check"><Check size={17}/></div><div><b>GitHub подключён</b><small>Выберите репозиторий — адрес и ветку подставим автоматически.</small></div><button className="disconnect-button" onClick={disconnectGithub}>Выйти</button></div><div className="field-label">Репозиторий</div><select className="repo-select" value={connectedRepo?`${gh.owner}/${gh.repo}`:''} onChange={e=>chooseGithubRepo(e.target.value)}><option value="">Выберите репозиторий…</option>{githubRepos.map(r=><option key={r.id} value={r.full_name}>{r.full_name}{r.private?' · приватный':''}</option>)}</select>{githubRepos.length===0&&<p className="repo-loading">Загружаю ваши репозитории…</p>}{connectedRepo&&<div className="selected-repo-card"><div><GitBranch size={14}/><span>Ветка</span></div><b>{gh.branch}</b><button onClick={()=>{setShowSettings(false);loadRepo()}}>Открыть проект <ArrowRight size={14}/></button></div>}<div className="security-notice"><ShieldCheck size={15}/><span><b>Публикация только после проверки</b><small>Изменения коммитятся в выбранный репозиторий только после вашего подтверждения.</small></span></div></>}</div>}
+      {!showGithub?<div className="modal-body"><div className="field-label">Провайдер модели</div><select value={config.provider} onChange={e=>{invalidateApiStatus(true);const v=e.target.value;setConfig(v==='Lachuga'?{provider:v,baseUrl:'https://lachuga.shop/api/llm/v1',model:''}:v==='DeepSeek'?{provider:v,baseUrl:'https://api.deepseek.com',model:'deepseek-chat'}:v==='OpenAI'?{provider:v,baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini'}:{provider:v,baseUrl:'',model:''})}}><option>Lachuga</option><option>DeepSeek</option><option>OpenAI</option><option>OpenAI-совместимый API</option></select><div className="field-label">Адрес API</div><input value={config.baseUrl} placeholder="https://api.example.com/v1" onChange={e=>{invalidateApiStatus(true);setConfig({...config,baseUrl:e.target.value})}}/><div className="field-label">ID модели / версия</div><div className="model-input-row"><input list="provider-model-catalog" value={config.model} placeholder="Загрузите список или введите ID" onChange={e=>{invalidateApiStatus();setConfig({...config,model:e.target.value})}}/><button onClick={loadAvailableModels} disabled={modelListStatus.state==='loading'}>{modelListStatus.state==='loading'?<LoaderCircle className="spin" size={13}/>:<RefreshCw size={13}/>} Список моделей</button></div><datalist id="provider-model-catalog">{modelCatalog.map(id=><option key={id} value={id}/>)}</datalist><div className={`model-list-status ${modelListStatus.state}`}>{modelListStatus.message}</div><div className="field-label">API-ключ</div><div className="secret-input"><input type={showApiKey?'text':'password'} value={apiKey} placeholder="Вставьте ключ провайдера" onChange={e=>handleApiKeyChange(e.target.value)}/><button onClick={()=>setShowApiKey(!showApiKey)}>{showApiKey?<EyeOff size={15}/>:<Eye size={15}/>}</button></div><div className={`api-status-card ${apiStatus.state}`}><span className="api-status-indicator"/><span className="api-status-copy"><b>{apiStatus.state==='verified'?(apiStatus.title||'Подключение подтверждено'):apiStatus.state==='checking'?(apiStatus.title||'Проверка подключения…'):apiStatus.state==='error'?(apiStatus.title||'Ошибка подключения'):(apiStatus.title||'Подключение не проверено')}</b><small>{apiStatus.message}</small></span><button className="api-test-button" onClick={testApiConnection} disabled={apiStatus.state==='checking'}>{apiStatus.state==='checking'?<LoaderCircle className="spin" size={14}/>:<RefreshCw size={14}/>} Проверить ключ</button></div><div className="api-test-disclaimer">Проверка ключа выполняет только GET /models и не отправляет запрос на генерацию; доступ к чату проверяется первым реальным сообщением.</div><div className="security-notice"><LockKeyhole size={15}/><span><b>Ключ хранится только на устройстве</b><small>Статус станет подтверждённым только после успешного ответа API. Ключ не отправляется в GitHub.</small></span></div><div className="agent-permissions"><label className="agent-permission-row"><input type="checkbox" checked={allowAgentUi} onChange={e=>setAgentUiPermission(e.target.checked)}/><span><b>Разрешить AI управлять интерфейсом без подтверждения</b><small>Если выключено, каждое действие (например, смена акцента или открытие вкладки) ждёт вашего подтверждения. На изменения файлов разрешение не распространяется.</small></span></label></div></div>:<div className="modal-body">{!githubToken?<><div className="github-oauth-card"><div className="github-big"><Github size={25}/></div><div><b>Войти через GitHub</b><p>Откроется официальный GitHub. Подтвердите вход — приложение само получит список ваших репозиториев.</p></div><button className="github-login-button" onClick={startGithubLogin} disabled={authBusy||!!deviceSession}>{authBusy?<LoaderCircle className="spin" size={17}/>:<Github size={17}/>} {deviceSession?'Ожидаем подтверждения…':'Продолжить с GitHub'} <ArrowRight size={15}/></button></div>{deviceSession&&<div className="github-device-code"><span>Введите этот одноразовый код на GitHub</span><strong>{deviceSession.userCode}</strong><a href={deviceSession.verificationUri} target="_blank" rel="noreferrer" onClick={e=>{e.preventDefault();Browser.open({url:deviceSession.verificationUri})}}>Открыть страницу подтверждения <ExternalLink size={13}/></a><small>После подтверждения вернитесь сюда — вход завершится автоматически.</small></div>}{!githubClientId&&<div className="security-notice amber"><ShieldCheck size={15}/><span><b>Нужно один раз включить OAuth для приложения</b><small>Нужен GitHub OAuth App с включённым Device Flow. Пользователю не нужно копировать токены.</small></span></div>}</>:<><div className="github-connected"><div className="connected-check"><Check size={17}/></div><div><b>GitHub подключён</b><small>Выберите репозиторий — адрес и ветку подставим автоматически.</small></div><button className="disconnect-button" onClick={disconnectGithub}>Выйти</button></div><div className="field-label">Репозиторий</div><select className="repo-select" value={connectedRepo?`${gh.owner}/${gh.repo}`:''} onChange={e=>chooseGithubRepo(e.target.value)}><option value="">Выберите репозиторий…</option>{githubRepos.map(r=><option key={r.id} value={r.full_name}>{r.full_name}{r.private?' · приватный':''}</option>)}</select>{githubRepos.length===0&&<p className="repo-loading">Загружаю ваши репозитории…</p>}{connectedRepo&&<div className="selected-repo-card"><div><GitBranch size={14}/><span>Ветка</span></div><b>{gh.branch}</b><button onClick={()=>{setShowSettings(false);loadRepo()}}>Открыть проект <ArrowRight size={14}/></button></div>}<div className="security-notice"><ShieldCheck size={15}/><span><b>Публикация только после проверки</b><small>Изменения коммитятся в выбранный репозиторий только после вашего подтверждения.</small></span></div></>}</div>}
       <div className="modal-footer"><span><ShieldCheck size={14}/> Доступы можно удалить в любой момент</span><button onClick={saveSettings}>{showGithub?'Готово':'Сохранить настройки'} <ArrowRight size={14}/></button></div></div></div>}
     {toast&&<div className="toast"><CheckCircle2 size={16}/>{toast}<button onClick={()=>setToast('')}><X size={14}/></button></div>}
     <div className="mobile-tabs"><button className={mobilePanel==='chat'?'active':''} onClick={()=>setMobilePanel('chat')}><MessageSquare size={17}/>Чат</button><button className={mobilePanel==='files'?'active':''} onClick={()=>setMobilePanel('files')}><Code2 size={17}/>Код</button><button className={mobilePanel==='preview'?'active':''} onClick={()=>setMobilePanel('preview')}><Eye size={17}/>Превью</button></div>

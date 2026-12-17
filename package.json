@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
+    "test": "node --test",
     "preview": "vite preview --host 0.0.0.0",
     "android:init": "cap add android",
     "android:icons": "python3 scripts/generate_android_icons.py android/app/src/main/res",
@@ -16,6 +17,7 @@
     "@capacitor/android": "^7.4.3",
     "@capacitor/browser": "^7.0.5",
     "@capacitor/core": "^7.4.3",
+    "esbuild-wasm": "^0.28.2",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
@@ -23,6 +25,7 @@
   "devDependencies": {
     "@capacitor/cli": "^7.4.3",
     "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "^0.25.12",
     "vite": "^6.0.7"
   },
   "overrides": {
