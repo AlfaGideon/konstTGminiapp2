@@ -9,14 +9,19 @@
     "preview": "vite preview --host 0.0.0.0",
     "android:init": "cap add android",
     "android:icons": "python3 scripts/generate_android_icons.py android/app/src/main/res",
-    "android:sync": "npm run build && cap sync android",
+    "android:sync": "npm run build && cap sync android && python3 scripts/configure_android_updater.py",
     "android:open": "cap open android"
   },
   "dependencies": {
+    "@capacitor-community/file-opener": "^7.0.1",
     "@capacitor/android": "^7.4.3",
     "@capacitor/browser": "^7.0.5",
+    "@capacitor/clipboard": "^7.0.4",
     "@capacitor/core": "^7.4.3",
+    "@capacitor/filesystem": "^7.1.9",
+    "esbuild-wasm": "^0.25.12",
     "lucide-react": "^0.468.0",
+    "partial-json": "^0.1.7",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
