@@ -17,6 +17,7 @@ on:
       - arena/be30c23d-konsttgminiapp2
 
 permissions:
+  actions: read
   contents: write
 
 env:
@@ -27,6 +28,7 @@ env:
 jobs:
   build-apk:
     name: Build debug APK
+    if: ${{ github.event_name != 'push' || !contains(github.event.head_commit.message, '[publish-existing-run=') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source
@@ -219,3 +221,79 @@ jobs:
           else
             gh release create "$tag" "$apk" --target "$GITHUB_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
           fi
+
+  publish-existing-apk:
+    name: Publish an existing APK artifact (no rebuild)
+    if: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[publish-existing-run=') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve and verify existing build
+        id: source
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          run_id="${COMMIT_MESSAGE#*publish-existing-run=}"
+          run_id="${run_id%%]*}"
+          app_version="${COMMIT_MESSAGE#*app-version=}"
+          app_version="${app_version%%]*}"
+          if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Missing source workflow run ID in commit message"
+            exit 1
+          fi
+          if ! [[ "$app_version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            echo "::error::Missing valid app version in commit message"
+            exit 1
+          fi
+
+          run_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id")"
+          conclusion="$(jq -r '.conclusion // empty' <<<"$run_json")"
+          source_branch="$(jq -r '.head_branch // empty' <<<"$run_json")"
+          source_sha="$(jq -r '.head_sha // empty' <<<"$run_json")"
+          source_number="$(jq -r '.run_number // empty' <<<"$run_json")"
+          source_message="$(jq -r '.head_commit.message // empty' <<<"$run_json")"
+          if [[ "$conclusion" != "success" || "$source_branch" != "$GITHUB_REF_NAME" || -z "$source_sha" ]]; then
+            echo "::error::Source run must be a successful build from this branch"
+            exit 1
+          fi
+          if [[ "$source_message" == *"app-version="* ]]; then
+            expected_version="${source_message#*app-version=}"
+            expected_version="${expected_version%%]*}"
+          else
+            expected_version="0.1.$source_number"
+          fi
+          if [[ "$app_version" != "$expected_version" ]]; then
+            echo "::error::Requested version $app_version does not match source run version $expected_version"
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "app_version=$app_version" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+          echo "Verified successful run $run_id for $app_version at $source_sha"
+
+      - name: Download signed APK from existing run
+        uses: actions/download-artifact@v4
+        with:
+          name: sborka-signed-release-apk
+          path: existing-apk
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish existing signed APK without rebuilding
+        env:
+          APP_VERSION: ${{ steps.source.outputs.app_version }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          apk="existing-apk/app-release.apk"
+          if [ ! -s "$apk" ]; then
+            echo "::error::Signed release APK artifact was not found"
+            exit 1
+          fi
+          tag="v${APP_VERSION}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists; refusing to overwrite it"
+            exit 1
+          fi
+          gh release create "$tag" "$apk" --target "$SOURCE_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
