@@ -229,6 +229,8 @@ jobs:
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve and verify existing build
         id: source
@@ -300,4 +302,14 @@ jobs:
             echo "::error::Release $tag already exists; refusing to overwrite it"
             exit 1
           fi
-          gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK."
+          set +e
+          release_output="$(gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "Сборка $APP_VERSION" --notes "Подписанное обновление приложения Сборка. После загрузки Android попросит подтвердить установку APK." 2>&1)"
+          release_status=$?
+          set -e
+          if [ "$release_status" -ne 0 ]; then
+            printf 'GitHub release creation failed: %s\n' "$release_output" >&2
+            annotation="$(printf '%s' "$release_output" | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=GitHub release creation failed::$annotation"
+            exit "$release_status"
+          fi
+          printf '%s\n' "$release_output"
